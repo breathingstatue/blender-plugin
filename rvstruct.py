@@ -75,8 +75,15 @@ class World:
         for bcube in range(self.bigcube_count):
             self.bigcubes.append(BigCube(file))
 
-        # Reads texture animation count
-        self.animation_count = struct.unpack("<l", file.read(4))[0]
+        # Reads texture animation count. Some legacy RVGlue files omit the
+        # final zero count and end directly after a valid BigCube table.
+        # Accept only that exact, unambiguous case; partial data and worlds
+        # requiring environment colors must still fail as truncated.
+        animation_count_data = file.read(4)
+        if not animation_count_data and self.env_count == 0:
+            self.animation_count = 0
+        else:
+            self.animation_count = struct.unpack("<l", animation_count_data)[0]
 
         # Reads all animations
         for anim in range(self.animation_count):
@@ -1559,6 +1566,8 @@ class NCP:
             self.lookup_grid.write(file)
 
     def generate_lookup_grid(self, grid_size=None):
+        from bisect import bisect_left, bisect_right
+
         grid = LookupGrid()
         if grid_size is None:
             grid.size = 1024
@@ -1580,22 +1589,22 @@ class NCP:
         grid.x0 = (bbox.xlo + bbox.xhi - grid.xsize * grid.size) / 2
         grid.z0 = (bbox.zlo + bbox.zhi - grid.zsize * grid.size) / 2
 
-        for z in range(grid.zsize):
-            zlo = grid.z0 + z * grid.size - 150
-            zhi = grid.z0 + (z + 1) * grid.size + 150
+        # Visit only the cells each face overlaps. Keep the 150-unit padding,
+        # strict bounds and face order of the original per-cell scan.
+        xlo = [grid.x0 + x * grid.size - 150 for x in range(grid.xsize)]
+        xhi = [grid.x0 + (x + 1) * grid.size + 150 for x in range(grid.xsize)]
+        zlo = [grid.z0 + z * grid.size - 150 for z in range(grid.zsize)]
+        zhi = [grid.z0 + (z + 1) * grid.size + 150 for z in range(grid.zsize)]
+        grid.lists = [LookupList() for _ in range(grid.xsize * grid.zsize)]
+        for i, poly in enumerate(self.polyhedra):
+            box = poly.bbox
+            xs = range(bisect_right(xhi, box.xlo), bisect_left(xlo, box.xhi))
+            for z in range(bisect_right(zhi, box.zlo), bisect_left(zlo, box.zhi)):
+                for x in xs:
+                    grid.lists[z * grid.xsize + x].polyhedron_idcs.append(i)
 
-            for x in range(grid.xsize):
-                xlo = grid.x0 + x * grid.size - 150
-                xhi = grid.x0 + (x + 1) * grid.size + 150
-
-                lookup = LookupList()
-                for i, poly in enumerate(self.polyhedra):
-                    if (poly.bbox.zhi > zlo and poly.bbox.zlo < zhi and
-                            poly.bbox.xhi > xlo and poly.bbox.xlo < xhi):
-                        lookup.polyhedron_idcs.append(i)
-
-                lookup.length = len(lookup.polyhedron_idcs)
-                grid.lists.append(lookup)
+        for lookup in grid.lists:
+            lookup.length = len(lookup.polyhedron_idcs)
 
         self.lookup_grid = grid
         return self
@@ -2347,14 +2356,14 @@ class Visibox:
             self.read(file)
 
     def read(self, file):
-        type_byte, id_byte, tag = struct.unpack("<BBH", file.read(4))
+        type_byte, id_byte, tag = struct.unpack("<BbH", file.read(4))
         self.type = type_byte
         self.id = id_byte
         self.tag = tag
         self.coords = struct.unpack("<6f", file.read(24))
 
     def write(self, file):
-        file.write(struct.pack("<BBH", self.type, self.id, self.tag))
+        file.write(struct.pack("<BbH", self.type, self.id, self.tag))
         file.write(struct.pack("<6f", *self.coords))
 
 

@@ -11,6 +11,7 @@ import bpy
 import mathutils
 from .common import to_revolt_coord, to_revolt_scale, to_or_matrix
 from .rvstruct import TrackZones
+from .makeitgood import box_transform, setting
 
 def export_file(filepath, scene):
     zones = TrackZones()
@@ -24,13 +25,13 @@ def export_file(filepath, scene):
         if not getattr(obj, "is_track_zone", False) and not obj.get("is_track_zone"):
             continue
 
-        zid = obj.get("track_zone_id")
+        zid = setting(obj, "track_zone_id")
         if zid is None:
             print(f"Skipping object {obj.name}: No 'track_zone_id' custom property found")
             continue
 
         # Convert object transforms to Re-Volt format
-        location, rotation_matrix, size = transforms_to_revolt(obj.location, obj.rotation_euler, obj.scale)
+        location, rotation_matrix, size = transforms_to_revolt(*box_transform(obj))
 
         zones.append(int(zid), location, rotation_matrix, size)
 

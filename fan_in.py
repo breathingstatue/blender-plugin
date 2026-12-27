@@ -121,6 +121,22 @@ def _remove_ai_node_handles(obj):
             _remove_object_and_mesh(child)
 
 
+def cleanup_deleted_ai_handles():
+    """Run after Blender has finished unlinking the deleted parent objects."""
+    scene = bpy.context.scene
+    if scene is None:
+        return
+    # Resolve objects at execution time in case of undo. The stored parent
+    # name can be stale after a rename or reused by a newly created gate.
+    orphans = [obj for obj in scene.objects if obj.parent is None
+               and obj.library is None and obj.get("is_ai_node_handle")]
+    if not orphans:
+        return
+    for obj in orphans:
+        _remove_object_and_mesh(obj)
+    rebuild_ai_route_visuals(scene)
+
+
 def _is_ai_route_visual_candidate(obj, collection):
     if obj.get("is_ai_route_visual"):
         return True
@@ -182,6 +198,14 @@ def update_ai_node_handles(obj, collection=None):
         handle["ai_handle_parent"] = obj.name
         handle.data.materials.append(material)
         collection.objects.link(handle)
+
+
+def ai_wall_flags(obj):
+    """Keep the original wall bytes when enabled, including values other than 3."""
+    return (
+        (obj.ai_left_wall_flags or 3) if obj.ai_left_wall else 0,
+        (obj.ai_right_wall_flags or 3) if obj.ai_right_wall else 0,
+    )
 
 
 def _set_ai_props(obj, node, index):
@@ -644,7 +668,7 @@ def _make_route_curve(visual_name, verts, edges, material, bevel_depth=0.07):
 def rebuild_ai_route_visuals(scene):
     collection = ensure_collection()
 
-    for old in list(bpy.data.objects):
+    for old in list(scene.objects):
         if _is_ai_route_visual_candidate(old, collection):
             _remove_object_and_mesh(old)
 

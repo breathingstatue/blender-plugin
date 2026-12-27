@@ -12,6 +12,7 @@ import bmesh
 import importlib
 from mathutils import Vector
 from . import common
+from . import model_settings
 from . import layers
 from .layers import set_face_env
 from . import rvstruct
@@ -28,9 +29,13 @@ if "bpy" in locals():
     importlib.reload(rvstruct)
     importlib.reload(img_in)
 
-def import_file(filepath, scene, model_name=None):
+def import_file(filepath, scene, model_name=None, texture_settings=None):
     meshes = []
     obj = None
+    model_name = model_name or model_settings.identity(filepath)
+    texture_settings = texture_settings or model_settings.legacy_settings(scene, [model_name])
+    if texture_settings is None:
+        raise ValueError('Choose a texture source before importing this model.')
 
     with open(filepath, 'rb') as file:
         filename = os.path.basename(filepath)
@@ -49,7 +54,7 @@ def import_file(filepath, scene, model_name=None):
         return None
 
     for index, model in enumerate(meshes):
-        me = import_m_mesh(model, filename, filepath, scene, model_name)
+        me = import_m_mesh(model, filename, filepath, scene, model_name, texture_settings=texture_settings)
         
         if len(meshes) > 1:
             # Fake user if there are multiple LoDs so they're kept when saving
@@ -64,15 +69,9 @@ def import_file(filepath, scene, model_name=None):
             obj = bpy.data.objects.new(filename, me)
 
             # Tag this object as a model so that texture assignment uses the correct slot
-            obj["is_model"] = True
-            
-            # Register model in an unused texture slot
-            for i in range(MAX_MODEL_SLOTS):
-                if not common.get_scene_value(scene, f"m_model_name_{i}", ""):
-                    common.set_scene_value(scene, f"m_model_name_{i}", base_name)
-                    common.set_scene_value(scene, f"m_texture_mode_{i}", "LEVEL_TEXTURES")  # or TEXTURE_NAME if that’s what you want
-                    common.set_scene_value(scene, f"m_texture_path_{i}", "C:/GAMES/RVGL/packs/game_files/levels/toy2/")  # Or ask from user
-                    break
+            obj.is_model = True
+            obj['source_path'] = filepath
+            model_settings.store(obj, texture_settings, filename)
 
             if obj.name not in bpy.context.scene.collection.objects:
                 bpy.context.scene.collection.objects.link(obj)
@@ -107,10 +106,10 @@ def import_file(filepath, scene, model_name=None):
 
     return obj
 
-def import_m_mesh(model, filename, filepath, scene, model_name, envlist=None):
+def import_m_mesh(model, filename, filepath, scene, model_name, envlist=None, texture_settings=None):
     me = bpy.data.meshes.new(name=filename)
     bm = bmesh.new()
-    add_rvmesh_to_bmesh(model, bm, me, filepath, scene, model_name, envlist)
+    add_rvmesh_to_bmesh(model, bm, me, filepath, scene, model_name, envlist, texture_settings)
     bm.normal_update()
     bm.to_mesh(me)
     bm.free()
@@ -118,7 +117,7 @@ def import_m_mesh(model, filename, filepath, scene, model_name, envlist=None):
 
     return me
 
-def add_rvmesh_to_bmesh(model, bm, me, filepath, scene, model_name, envlist=None):
+def add_rvmesh_to_bmesh(model, bm, me, filepath, scene, model_name, envlist=None, texture_settings=None):
     uv_layer = bm.loops.layers.uv.new("UVMap")
     vc_layer = bm.loops.layers.color.new("Col")
     env_layer = bm.loops.layers.color.new("Env")
@@ -149,7 +148,7 @@ def add_rvmesh_to_bmesh(model, bm, me, filepath, scene, model_name, envlist=None
             continue
 
         if poly.texture >= 0:
-            texture_path = get_model_texture_path(filepath, poly.texture, scene, model_name)
+            texture_path = get_model_texture_path(filepath, poly.texture, scene, model_name, texture_settings)
             if texture_path and os.path.isfile(texture_path):
                 material_name = os.path.basename(texture_path)
                 material = bpy.data.materials.get(material_name)
@@ -228,28 +227,7 @@ def assign_uv_tex_material(obj, base_name=None, model_name=None):
     texnum_layer = bm.faces.layers.int.get("Texture Number") or bm.faces.layers.int.new("Texture Number")
     bmp_materials = get_bmp_materials()
 
-    # Determine source_mode and base texture name per model
-    source_mode = 'VERTEX_COLOR'
-    base_name_for_texture = ""
-    texture_path = ""
-
-    if model_name:
-        for i in range(MAX_MODEL_SLOTS):
-            if common.get_scene_value(scene, f"m_model_name_{i}", "") == model_name:
-                source_mode = common.get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-                texture_path = common.get_scene_value(scene, f"m_texture_path_{i}", "")
-                if source_mode == "TEXTURE_NAME":
-                    base_name_for_texture = os.path.splitext(os.path.basename(texture_path))[0].lower()
-                elif source_mode == "LEVEL_TEXTURES":
-                    base_name_for_texture = os.path.basename(texture_path.rstrip("/\\")).lower()
-
-                # DEBUG OUTPUT HERE
-                print(f"[DEBUG] assign_uv_tex_material matched model slot {i}")
-                print(f"[DEBUG] model_name = {model_name}")
-                print(f"[DEBUG] source_mode = {source_mode}")
-                print(f"[DEBUG] texture_path = {texture_path}")
-                print(f"[DEBUG] base_name_for_texture = {base_name_for_texture}")
-                break
+    source_mode, base_name_for_texture = model_settings.binding(obj, scene)
 
     for face in bm.faces:
         tex_num = face[texnum_layer]

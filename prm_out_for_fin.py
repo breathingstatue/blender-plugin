@@ -82,13 +82,18 @@ def get_texture_from_material(face, obj):
     print(f"Error: No material found for {obj.name}")
     return None
 
-def export_mesh(me, obj, scene, filepath, world=None):
+def export_mesh(me, obj, scene, filepath, world=None, *, apply_transform=True,
+                prefer_texture_numbers=False):
     """
     This exports an object to an rvstruct object. This is also used for .w
     meshes since they're pretty much the same as PRM. The only additions are
     boundaries and the per-face environment color.
     If an rvstruct world object is provided, this will return an rvstruct.mesh
     instead of an rvstruct.PRM.
+    FIN callers disable apply_transform because the instance matrix already
+    stores rotation and scale; direct PRM exports retain the scene settings.
+    prefer_texture_numbers reads an existing face texture layer for FIN without
+    reassigning viewport materials. Meshes without that layer use materials.
     """
     # Creates a bmesh from the supplied mesh
     bm = bmesh.new()
@@ -96,14 +101,14 @@ def export_mesh(me, obj, scene, filepath, world=None):
 
     if world is None:
         # Applies the object scale if enabled
-        if scene.apply_scale:
+        if apply_transform and scene.apply_scale:
             bmesh.ops.scale(
                 bm,
                 vec=obj.scale,
                 verts=bm.verts
             )
         # Applies the object rotation if enabled
-        if scene.apply_rotation:
+        if apply_transform and scene.apply_rotation:
             bmesh.ops.rotate(
                 bm,
                 cent=obj.location,
@@ -162,6 +167,7 @@ def export_mesh(me, obj, scene, filepath, world=None):
                        bm.faces.layers.float.new("EnvAlpha"))
     va_layer = (bm.loops.layers.color.get("Alpha") or
                 bm.loops.layers.color.new("Alpha"))
+    has_texnum_layer = bm.faces.layers.int.get('Texture Number') is not None
     texnum_layer = (bm.faces.layers.int.get("Texture Number") or
                     bm.faces.layers.int.new("Texture Number"))
     type_layer = (bm.faces.layers.int.get("Type") or
@@ -208,18 +214,12 @@ def export_mesh(me, obj, scene, filepath, world=None):
             except Exception:
                 face_texnum = -1
 
-        if scene.use_tex_num:
+        if scene.use_tex_num or (prefer_texture_numbers and has_texnum_layer):
             # honor the layer strictly; -1 means "no texture"
             poly.texture = face_texnum
         else:
-            # 2) Fallback: derive from material image name (only if layer isn't used)
-            image = get_texture_from_material(face, obj)
-            if image:
-                # texture_to_int should handle ".bmp" and case;
-                # if you need a base-aware mapping, swap in your own mapper here.
-                poly.texture = texture_to_int(image.name)
-            else:
-                poly.texture = -1
+            mat = obj.material_slots[face.material_index].material if face.material_index < len(obj.material_slots) else None
+            poly.texture = common.texture_page_from_material(mat, common.object_texture_base(obj, scene))
 
         # Sets vertex indices for the polygon
         vert_order = [2, 1, 0, 3] if not is_quad else [3, 2, 1, 0]

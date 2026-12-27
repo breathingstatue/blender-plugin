@@ -56,7 +56,8 @@ def import_file(filepath, scene):
         if meshes.index(prm) == 0:
             dprint("Creating Blender object for {}...".format(filename))
 
-            obj = bpy.data.objects.new(filename, me)
+            obj = bpy.data.objects.new(os.path.splitext(filename)[0], me)
+            obj["rv_source_filename"] = filename
             bpy.context.scene.collection.objects.link(obj)
             bpy.context.view_layer.objects.active = obj
             mesh_objects = [obj for obj in scene.objects if obj.type == 'MESH']

@@ -10,6 +10,7 @@ from mathutils import Vector as BlenderVector
 
 from . import rvstruct
 from .common import to_blender_coord
+from .makeitgood import setting
 
 
 COLLECTION_NAME = "POS_NODES"
@@ -152,29 +153,24 @@ def create_pos_node_object(node=None, index=0, collection=None, location=None, n
     return obj
 
 
-def _pos_objects(scene):
-    collection = bpy.data.collections.get(COLLECTION_NAME)
-    source = collection.objects if collection else scene.objects
+def pos_objects(scene):
     return sorted(
-        [obj for obj in source if getattr(obj, "is_pos_node", False) or obj.get("is_pos_node")],
-        key=lambda obj: int(getattr(obj, "pos_node_index", obj.get("pos_node_index", 0))),
+        [obj for obj in scene.objects if getattr(obj, "is_pos_node", False) or obj.get("is_pos_node")],
+        key=pos_index,
     )
 
 
-def _pos_index(obj):
-    return int(getattr(obj, "pos_node_index", obj.get("pos_node_index", 0)))
+def pos_index(obj):
+    return int(setting(obj, "pos_node_index"))
 
 
 def _pos_location(obj):
     return obj.matrix_world.translation.copy()
 
 
-def _connections(obj, attr_name, key_name):
-    values = list(getattr(obj, attr_name, obj.get(key_name, [-1, -1, -1, -1])))
-    values = [int(v) for v in values[:4]]
-    while len(values) < 4:
-        values.append(-1)
-    return values
+def pos_connections(obj, key):
+    values = [int(v) for v in setting(obj, key, ())[:4]]
+    return values + [-1] * (4 - len(values))
 
 
 def _make_route_mesh(name, verts, edges, material):
@@ -194,21 +190,21 @@ def _make_route_mesh(name, verts, edges, material):
 
 def rebuild_pos_route_visuals(scene):
     collection = ensure_collection()
-    for obj in list(bpy.data.objects):
+    for obj in list(scene.objects):
         if _is_pos_route_visual_candidate(obj, collection):
             _remove_object_and_data(obj)
 
-    objects = _pos_objects(scene)
+    objects = pos_objects(scene)
     if len(objects) < 2:
         return None
 
-    by_index = {_pos_index(obj): obj for obj in objects}
+    by_index = {pos_index(obj): obj for obj in objects}
     verts = []
     edges = []
     seen = set()
     for obj in objects:
-        source_index = _pos_index(obj)
-        for target_index in _connections(obj, "pos_next_nodes", "pos_next_nodes"):
+        source_index = pos_index(obj)
+        for target_index in pos_connections(obj, "pos_next_nodes"):
             if target_index not in by_index:
                 continue
             edge_key = tuple(sorted((source_index, target_index)))

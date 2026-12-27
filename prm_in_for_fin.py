@@ -47,7 +47,7 @@ def import_file(filepath, scene, texture_base_name=None):
     print(f"Imported {filename} ({len(meshes)} meshes)")
 
     for index, prm in enumerate(meshes):
-        me = import_prm_mesh(prm, filename, filepath, scene)
+        me = import_prm_mesh(prm, filename, filepath, scene, texture_base_name=texture_base_name)
 
         if len(meshes) > 1:
             # Fake user if there are multiple LoDs so they're kept when saving
@@ -79,10 +79,10 @@ def import_file(filepath, scene, texture_base_name=None):
 
     return obj
 
-def import_prm_mesh(prm, filename, filepath, scene, envlist=None):
+def import_prm_mesh(prm, filename, filepath, scene, envlist=None, texture_base_name=None):
     me = bpy.data.meshes.new(name=filename)
     bm = bmesh.new()
-    add_rvmesh_to_bmesh(prm, bm, me, filepath, scene, envlist)
+    add_rvmesh_to_bmesh(prm, bm, me, filepath, scene, envlist, texture_base_name)
     bm.normal_update()
     bm.to_mesh(me)
     bm.free()
@@ -90,7 +90,7 @@ def import_prm_mesh(prm, filename, filepath, scene, envlist=None):
 
     return me
 
-def add_rvmesh_to_bmesh(prm, bm, me, filepath, scene, envlist=None):
+def add_rvmesh_to_bmesh(prm, bm, me, filepath, scene, envlist=None, texture_base_name=None):
     from .common import get_world_texture_path
     
     uv_layer = bm.loops.layers.uv.new("UVMap")
@@ -123,7 +123,7 @@ def add_rvmesh_to_bmesh(prm, bm, me, filepath, scene, envlist=None):
             continue
 
         if poly.texture >= 0:
-            texture_path = get_world_texture_path(filepath, poly.texture, scene)
+            texture_path = get_world_texture_path(filepath, poly.texture, scene, texture_base_name)
             if texture_path and os.path.isfile(texture_path):
                 material_name = os.path.basename(texture_path)
                 material = bpy.data.materials.get(material_name)
@@ -251,11 +251,7 @@ def get_base_name_for_layers(obj, override=None):
     return base_name
 
 def int_to_texture_suffix(tex_num):
-    # Convert an integer to a texture suffix (a, b, c, ..., z, aa, ab, ...)
-    suffix1 = chr(tex_num % 26 + 97)
-    suffix2_num = tex_num // 26 - 1
-    suffix2 = chr(suffix2_num % 26 + 97) if suffix2_num >= 0 else ''
-    return suffix2 + suffix1
+    return common.int_to_texture(tex_num, '')[:-4]
 
 def apply_env_data(mesh_data, world, polygons, envlist, obj_name):
     """

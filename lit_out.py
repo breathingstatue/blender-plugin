@@ -5,10 +5,10 @@ Purpose: Exports Re-Volt light files (.lit) from Blender
 
 import bpy
 from . import rvstruct
+from .makeitgood import mesh_bounds, shadow_transform
 from .common import (
     to_revolt_coord,
     dprint,
-    SCALE,
     to_revolt_axis,  # (x, y, z) -> (x, -z, y)
 )
 
@@ -33,9 +33,6 @@ def _encode_world_mode(mode, flicker):
     else:
         base = 7
     return (base | 0x10) if flicker else base
-
-def from_blender_scale(num: float) -> float:
-    return float(num) / float(SCALE)
 
 def _blender_R_to_rv_R3_rows(R_bl_3x3):
     """
@@ -67,11 +64,13 @@ def export_file(filepath, scene):
     for obj in light_objs:
         light = rvstruct.Light()
 
-        # Position
-        light.position = rvstruct.Vector(data=to_revolt_coord(obj.location))
-
-        # Rotation-only 3x3 from world rotation (scale-independent)
-        R_bl = obj.matrix_world.to_quaternion().to_matrix()
+        kind = getattr(obj, "light_type", obj.get("light_type", "OMNI"))
+        if kind == "SQUARE_SHADOW":
+            center, R_bl, light.size = shadow_transform(obj)
+        else:
+            center = mesh_bounds(obj)[0] if obj.get("rv_mig_mesh") else obj.matrix_world.translation
+            R_bl = obj.matrix_world.to_quaternion().to_matrix()
+        light.position = rvstruct.Vector(data=to_revolt_coord(center))
         light.matrix = rvstruct.Matrix()
         light.matrix.data = _blender_R_to_rv_R3_rows(R_bl)
 
@@ -89,22 +88,12 @@ def export_file(filepath, scene):
         light.flicker_mode = _encode_world_mode(world_mode, flicker)
 
         # Type (use stored human-readable string)
-        kind = getattr(obj, "light_type", obj.get("light_type", "OMNI"))
         light.light_type = _encode_light_type(kind)
 
         # Payload and reach
         if kind == "SQUARE_SHADOW":
-            size_prop = getattr(obj, "light_size", obj.get("light_size", None))
-            if size_prop:
-                sx, sy, sz = map(float, size_prop)  # RV order
-            else:
-                s = obj.scale
-                sx = from_blender_scale(float(s.x))  # Blender X -> RV X
-                sy = from_blender_scale(float(s.z))  # Blender Z -> RV Y
-                sz = from_blender_scale(float(s.y))  # Blender Y -> RV Z
-            light.size = (sx, sy, sz)
             light.rgb = (1.0, 1.0, 1.0)  # unused for squares
-            light.reach = float(max(sx, sy, sz) * SHADOW_REACH_FACTOR)
+            light.reach = float(max(light.size) * SHADOW_REACH_FACTOR)
         else:
             rgb = getattr(obj, "light_rgb", obj.get("light_rgb", (255, 255, 255)))
             light.rgb = (

@@ -18,10 +18,13 @@ import math
 import mathutils
 import string
 from mathutils import Vector as BlenderVector
-from mathutils.bvhtree import BVHTree
+from . import route_collision
 from bpy_extras.io_utils import ExportHelper
 from bpy_extras.io_utils import ImportHelper
 from . import common
+from . import makeitgood
+from . import model_settings
+from .car_parts import is_car_part, is_part_kind, model_filename, find_body
 from . import tools
 from .hul_in import create_sphere
 from .texanim import *
@@ -31,6 +34,7 @@ from . import carinfo
 from .common import MAX_MODEL_SLOTS, get_format, FORMAT_PRM, FORMAT_FIN, FORMAT_NCP, FORMAT_HUL, FORMAT_W, FORMAT_M, FORMAT_RIM
 from .common import FORMAT_TAZ, FORMAT_TRI, FORMAT_UNK, MATERIALS, COLORS, FORMAT_FOB, FORMAT_FAN, FORMAT_PAN, FORMAT_LIT, FORMAT_VIS, FORMAT_FLD
 from .common import get_model_materials, get_errors, msg_box, FORMATS, to_revolt_scale, FORMAT_CAR, TEX_PAGES_MAX, int_to_texture
+from .common import FORMAT_OBJECT_ANIMATION
 from .common import to_revolt_coord, clean_model_base_name, set_level_texture_base_from_filepath, apply_fob_range_scale
 from .common import get_scene_value, set_scene_value
 from .common import generate_fob_name, create_directional_fob_mesh_ui
@@ -44,8 +48,10 @@ from .texanim import copy_frame_to_uv, copy_uv_to_frame
 from .tools import AI_NODE_PROPERTY_ITEMS, trigger_type_items, fob_type_items, visibox_type_items, get_rig_objects, get_rig_root, rig_world_bbox_center
 from .fob_subtypes import OBJECT_TYPE_NAMES
 from .tri_in import create_trigger
-from .fan_in import create_ai_node_object, ensure_collection, rebuild_ai_route_visuals, update_ai_node_handles
+from .fan_in import ai_wall_flags, create_ai_node_object, ensure_collection, rebuild_ai_route_visuals, update_ai_node_handles
 from .pan_in import create_pos_node_object, ensure_collection as ensure_pos_collection, rebuild_pos_route_visuals
+from .pan_in import pos_connections, pos_index as _pos_node_index, pos_objects as _pos_node_objects
+from .pan_out import pos_distances
 
 from bpy.props import (
     BoolProperty,
@@ -80,7 +86,7 @@ class ImportRV(bpy.types.Operator):
         scene = context.scene
         frmt = get_format(self.filepath)
 
-        if frmt in {FORMAT_W, FORMAT_PRM, FORMAT_FIN, FORMAT_M}:
+        if frmt in {FORMAT_W, FORMAT_PRM} and not get_scene_value(scene, 'level_texture_base', ''):
             set_level_texture_base_from_filepath(scene, self.filepath)
 
         start_time = time.time()
@@ -94,6 +100,12 @@ class ImportRV(bpy.types.Operator):
             if frmt == FORMAT_UNK:
                 self.report({'ERROR'}, "Unsupported format.")
                 result = {'CANCELLED'}
+
+            elif frmt == FORMAT_OBJECT_ANIMATION:
+                from . import object_animations
+                warning = object_animations.import_file(self.filepath, scene)
+                if warning:
+                    self.report({'WARNING'}, warning)
 
             elif frmt == FORMAT_CAR:
                 from . import parameters_in
@@ -160,11 +172,9 @@ class ImportRV(bpy.types.Operator):
 
                 context.scene.pending_import_filepath = self.filepath
                 model_name = os.path.splitext(os.path.basename(self.filepath))[0].lower()
-                context.scene.m_model_name_0 = model_name
-
                 bpy.ops.import_scene.set_texture_source(
                     'INVOKE_DEFAULT',
-                    slot_index=0,
+                    filepath=self.filepath,
                     model_name=model_name
                 )
 
@@ -192,6 +202,8 @@ class ImportRV(bpy.types.Operator):
     def draw(self, context):
         layout = self.layout
         space = context.space_data
+        if not space or not hasattr(space, 'params'):
+            return
 
         # Gets the format from the file path
         frmt = get_format(space.params.filename)
@@ -238,6 +250,15 @@ class ExportRV(bpy.types.Operator):
         update=None
     )
 
+    def draw(self, context):
+        self.layout.prop(self, "format_type")
+        params = getattr(context.space_data, "params", None)
+        filename = getattr(params, "filename", self.filepath)
+        if self.format_type == 'NCP' or filename.lower().endswith(".ncp"):
+            self.layout.prop(context.scene, "ncp_thicken_thin_walls")
+            if context.scene.ncp_thicken_thin_walls:
+                self.layout.prop(context.scene, "ncp_wall_thickness")
+
     def execute(self, context):
         # Fallback for filepath if user somehow runs execute without fileselect
         if not self.filepath:
@@ -255,6 +276,9 @@ class ExportRV(bpy.types.Operator):
 
         base, ext = os.path.splitext(self.filepath)
         ext = ext.lower()
+
+        if get_format(self.filepath) == FORMAT_OBJECT_ANIMATION:
+            return bpy.ops.export_scene.rv_object_animations(filepath=self.filepath)
 
         # --- Determine actual format ---
         if ext in ext_map:
@@ -277,8 +301,11 @@ class ExportRV(bpy.types.Operator):
         context.scene["last_exported_filepath"] = self.filepath
         context.scene["last_exported_format"] = self.format_type
 
-        result = exec_export(self.filepath, self.format_type, context)
-        return result
+        try:
+            return exec_export(self.filepath, self.format_type, context)
+        except (ValueError, OSError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
 
     def invoke(self, context, event):
         # Restore last used format if available
@@ -296,6 +323,17 @@ class ExportRV(bpy.types.Operator):
         last_path = context.scene.get("last_exported_filepath")
         if last_path:
             self.filepath = last_path
+
+        # Suggest the selected car part instead of the previous part's filename.
+        # Keep this in invoke so edits made in the file browser are respected.
+        if len(context.selected_objects) == 1:
+            obj = context.selected_objects[0]
+            if obj.type == 'MESH' and is_car_part(obj):
+                self.filepath = os.path.join(os.path.dirname(self.filepath), model_filename(obj))
+                self.format_type = 'PRM'
+            elif obj.type == 'MESH' and getattr(obj, 'is_model', False):
+                self.filepath = os.path.join(os.path.dirname(self.filepath), model_settings.filename(obj))
+                self.format_type = 'M'
 
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
@@ -327,11 +365,11 @@ class ExportExtension(bpy.types.Operator):
     )
 
     def invoke(self, context, event):
+        self.level_texture_base = get_scene_value(context.scene, 'level_texture_base', '')
         # Determine if a prompt is necessary (e.g., no 'car.bmp' present)
         if len(context.selected_objects) == 1:
             obj = context.selected_objects[0]
-            car_part_prefixes = ["body", "wheel", "axle", "spring", "pin", "spinner"]
-            if any(obj.name.startswith(prefix) for prefix in car_part_prefixes):
+            if is_car_part(obj):
                 car_texture = bpy.data.images.get('car')
                 car_bmp_texture = bpy.data.images.get('car.bmp')
                 if not car_texture and not car_bmp_texture:
@@ -384,6 +422,15 @@ def exec_export(filepath, format_type, context):
     import shutil
     import time
 
+    # Resolve the active car part before any export or material changes.
+    extension = os.path.splitext(filepath)[1].lower()
+    if extension == '.prm' or (not extension and format_type == 'PRM'):
+        obj = context.view_layer.objects.active
+        if obj is not None and obj.type == 'MESH' and is_car_part(obj):
+            from .car_roles import needs_mapping
+            if needs_mapping(context, whole_car=False):
+                return bpy.ops.export_scene.revolt_car_roles(
+                    'INVOKE_DEFAULT', whole_car=False, filepath=filepath)
     start_time = time.time()
     bpy.context.window.cursor_set("WAIT")
 
@@ -478,45 +525,15 @@ def exec_export(filepath, format_type, context):
 
         elif frmt == 'M':
             from . import m_out
-            scene = context.scene
-
-            model_name = os.path.splitext(os.path.basename(filepath))[0].lower()
-
-            # --- 1) If we already have a slot for this model, skip the prompt entirely ---
-            from .common import get_scene_value  # if not already imported at top
-
-            existing_slot = -1
-            for i in range(MAX_MODEL_SLOTS):
-                slot_name = get_scene_value(scene, f"m_model_name_{i}", "").lower()
-                if slot_name == model_name:
-                    existing_slot = i
-                    break
-
-            if existing_slot != -1:
-                print(f"[M EXPORT] Using existing texture config for '{model_name}' (slot {existing_slot}), no prompt.")
-                m_out.export_file(filepath, scene)
-                return {'FINISHED'}
-
-            # --- 2) Second-chance path: skip prompt if flag is set (dialog already ran) ---
-            if scene.get("skip_texture_prompt_once", False):
-                print("[M EXPORT] skip_texture_prompt_once=True → exporting directly without prompting")
-                del scene["skip_texture_prompt_once"]
-                m_out.export_file(filepath, scene)
-                return {'FINISHED'}
-
-            # --- 3) Otherwise: first time for this model → optional light check + prompt ---
-            print("Checking textures before exporting .m file...")
-            export_folder = os.path.dirname(filepath)
-            missing = check_missing_textures(export_folder)
-
-            if missing:
-                print(f"[WARNING] {len(missing)} texture(s) not found in export folder, but continuing anyway.")
-                print("[INFO] RVGL will find textures from its own folders")
-
-            scene.last_exported_filepath = filepath
-            scene["skip_texture_prompt_once"] = True
-            bpy.ops.wm.prompt_texture_prefix_model('INVOKE_DEFAULT', model_name=model_name)
-            return {'CANCELLED'}
+            obj = context.view_layer.objects.active
+            if obj is None or obj.type != 'MESH':
+                raise ValueError('Select a mesh model to export.')
+            try:
+                model_settings.require(obj, context.scene)
+            except ValueError:
+                return bpy.ops.object.mark_as_model(
+                    'INVOKE_DEFAULT', object_name=obj.name, resume_filepath=filepath)
+            m_out.export_file(filepath, context.scene)
 
     finally:
         bpy.context.preferences.edit.use_global_undo = True
@@ -528,187 +545,103 @@ def exec_export(filepath, format_type, context):
     
 class MFileExtension(bpy.types.Operator):
     bl_idname = "import_scene.set_texture_source"
-    bl_label = "Set Texture Source"
-    bl_description = "Choose how to load textures for .m file import"
-
-    slot_index: bpy.props.IntProperty(name="Slot Index", default=-1)
-    model_name: bpy.props.StringProperty(name="Model Name", default="")
-
-    choice: bpy.props.EnumProperty(
-        name="Source",
-        description="Choose how to load textures",
-        items=[
-            ('LEVEL_TEXTURES', "Level Textures", "Select a folder with texturea.bmp, textureb.bmp..."),
-            ('TEXTURE_NAME', "Texture File", "Select a single texture file like fxpage1.bmp"),
-            ('VERTEX_COLOR', "Vertex Colours", "Skip texture loading entirely"),
-        ],
-        default='LEVEL_TEXTURES'
-    )
-
-    texture_folder: bpy.props.StringProperty(
-        name="Folder",
-        subtype='DIR_PATH'
-    )
-
-    texture_file: bpy.props.StringProperty(
-        name="File",
-        subtype='FILE_PATH'
-    )
+    bl_label = "Import Model: Texture Source"
+    bl_description = "Choose this model's textures without changing other models"
+    slot_index: bpy.props.IntProperty(default=-1, options={'HIDDEN'})  # legacy callers
+    model_name: bpy.props.StringProperty(name="Model Name")
+    filepath: bpy.props.StringProperty(subtype='FILE_PATH')
+    choice: bpy.props.EnumProperty(name="Texture Source", items=model_settings.MODES[1:], default='LEVEL_TEXTURES')
+    texture_folder: bpy.props.StringProperty(name="Texture Folder", subtype='DIR_PATH')
+    texture_file: bpy.props.StringProperty(name="Texture File", subtype='FILE_PATH')
+    texture_base: bpy.props.StringProperty(name="Track / Texture Base")
 
     def draw(self, context):
-        layout = self.layout
-
-        # Inline fxpage1 warning logic
-        fxpage1_models = {
-            "aerial", "aerialt", "beachball", "bottle",
-            "firework", "generator", "speedup"
-        }
-        if self.model_name and self.model_name.lower() in fxpage1_models:
-            box = layout.box()
-            box.label(text=f"'{self.model_name}' usually uses fxpage1.bmp", icon='INFO')
-
-        layout.prop(self, "choice")
-
+        self.layout.label(text=self.model_name)
+        self.layout.prop(self, 'choice')
         if self.choice == 'LEVEL_TEXTURES':
-            layout.prop(self, "texture_folder")
+            self.layout.prop(self, 'texture_base')
+            self.layout.prop(self, 'texture_folder')
         elif self.choice == 'TEXTURE_NAME':
-            layout.prop(self, "texture_file")
-        elif self.choice == 'VERTEX_COLOR':
-            layout.label(text="No texture will be loaded; vertex colours will be used.")
+            self.layout.prop(self, 'texture_file')
+
+    def invoke(self, context, event):
+        self.filepath = self.filepath or context.scene.pending_import_filepath
+        self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
+        self.texture_folder = os.path.dirname(bpy.path.abspath(self.filepath))
+        try:
+            config = model_settings.legacy_settings(context.scene, [self.model_name])
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            config = None
+        if config:
+            self.choice = config['mode']
+            self.texture_file = config['file']
+            self.texture_folder = config['folder'] or self.texture_folder
+            self.texture_base = model_settings.texture_base(config, context.scene)
+        return context.window_manager.invoke_props_dialog(self, width=450)
 
     def execute(self, context):
         scene = context.scene
-
-        if not (0 <= self.slot_index < MAX_MODEL_SLOTS):
-            self.report({'ERROR'}, "Invalid model slot index.")
+        filepath = self.filepath or scene.pending_import_filepath
+        if not filepath:
+            self.report({'ERROR'}, 'Choose a model file to import.')
             return {'CANCELLED'}
-
-        # Save selected model name
-        set_scene_value(scene, f"m_model_name_{self.slot_index}", self.model_name)
-
-        # Store selected choice and path
-        set_scene_value(scene, f"m_texture_mode_{self.slot_index}", self.choice)
-        if self.choice == 'LEVEL_TEXTURES':
-            if not os.path.isdir(self.texture_folder):
-                self.report({'ERROR'}, "Invalid folder path")
-                return {'CANCELLED'}
-            set_scene_value(scene, f"m_texture_path_{self.slot_index}", self.texture_folder)
-
-        elif self.choice == 'TEXTURE_NAME':
-            if not self.texture_file.lower().endswith('.bmp') or not os.path.isfile(self.texture_file):
-                self.report({'ERROR'}, "Please select a valid .bmp file")
-                return {'CANCELLED'}
-            set_scene_value(scene, f"m_texture_path_{self.slot_index}", self.texture_file)
-
-        else:  # VERTEX_COLOR
-            set_scene_value(scene, f"m_texture_path_{self.slot_index}", "")  # Clear path
-
-        print(
-            f"[SLOT {self.slot_index}] {self.model_name} → {self.choice}, Path: "
-            f"{get_scene_value(scene, f'm_texture_path_{self.slot_index}', '')}"
-        )
-
-        # If this was a .m or .fin import that was cancelled earlier
-        filepath = getattr(scene, "pending_import_filepath", "")
-        if filepath:
-            # Clear pending filepath (StringProperty lives on Scene, not ID props)
-            scene.pending_import_filepath = ""
-            if filepath.lower().endswith(".m"):
-                from . import m_in
-                m_in.import_file(filepath, scene, model_name=self.model_name)
-            elif filepath.lower().endswith(".fin"):
-                from . import fin_in
-                fin_in.import_file(filepath, scene)
-
+        prefix = self.texture_base.strip().lower() or get_scene_value(scene, 'level_texture_base', '')
+        folder = bpy.path.abspath(self.texture_folder) if self.texture_folder else os.path.dirname(bpy.path.abspath(filepath))
+        texture_file = self.texture_file
+        if texture_file.startswith('//'):
+            texture_file = bpy.path.abspath(texture_file)
+        elif texture_file and not os.path.isabs(texture_file):
+            texture_file = os.path.join(os.path.dirname(bpy.path.abspath(filepath)), texture_file)
+        if self.choice == 'LEVEL_TEXTURES' and (not prefix or not os.path.isdir(folder)):
+            self.report({'ERROR'}, 'Enter the track texture base and select an existing texture folder.')
+            return {'CANCELLED'}
+        if self.choice == 'TEXTURE_NAME' and not os.path.isfile(texture_file):
+            self.report({'ERROR'}, 'Select an existing texture image.')
+            return {'CANCELLED'}
+        if self.choice == 'LEVEL_TEXTURES' and not get_scene_value(scene, 'level_texture_base', ''):
+            set_scene_value(scene, 'level_texture_base', prefix)
+        config = dict(mode=self.choice, folder=folder, file=texture_file,
+                      prefix='' if prefix == get_scene_value(scene, 'level_texture_base', '') else prefix)
+        from . import m_in
+        try:
+            m_in.import_file(filepath, scene, model_name=self.model_name, texture_settings=config)
+        except (ValueError, OSError) as exc:
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+        scene.pending_import_filepath = ''
         return {'FINISHED'}
 
-    def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=500)
+    def cancel(self, context):
+        context.scene.pending_import_filepath = ''
+
 
 class TexturePrefixPrompt(bpy.types.Operator):
+    """Compatibility entry point for scripts using the previous model dialog."""
     bl_idname = "wm.prompt_texture_prefix_model"
-    bl_label = "Texture Prefix Selection"
-    bl_description = "Choose texture mode for a specific .m model"
-
+    bl_label = "Model Texture Settings"
     model_name: bpy.props.StringProperty()
-
-    choice: bpy.props.EnumProperty(
-        name="Source",
-        items=[
-            ('LEVEL_TEXTURES', "Level Texture", "Use prefix like 'market', textures must be suffixed like 'tracka.bmp'"),
-            ('TEXTURE_NAME', "Texture Filename", "Use exact texture filename, no suffixing"),
-            ('VERTEX_COLOR', "Vertex Colours", "Ignore textures entirely"),
-        ],
-        default='LEVEL_TEXTURES'
-    )
-
-    texture_path_input: bpy.props.StringProperty(
-        name="Folder/File",
-        description="Folder/File",
-        subtype='FILE_PATH',
-        default=""
-    )
-
-    def draw(self, context):
-        layout = self.layout
-        layout.label(text=f"Texture settings for model: {self.model_name}")
-        layout.prop(self, "choice", expand=True)
-        if self.choice == 'LEVEL_TEXTURES':
-            layout.prop(self, "texture_path_input", text="Folder With Track Textures")
-        elif self.choice == 'TEXTURE_NAME':
-            layout.prop(self, "texture_path_input", text="Texture File (.bmp)")
-
-    def execute(self, context):
-        scene = context.scene
-
-        from .common import get_scene_value, set_scene_value
-
-        # --- Reuse existing slot if present ---
-        target_slot = -1
-        for i in range(MAX_MODEL_SLOTS):
-            slot_name = get_scene_value(scene, f"m_model_name_{i}", "").lower()
-            if slot_name == self.model_name.lower():
-                target_slot = i
-                break
-
-        # --- Otherwise pick first free slot ---
-        if target_slot == -1:
-            for i in range(MAX_MODEL_SLOTS):
-                slot_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                if not slot_name:
-                    target_slot = i
-                    break
-
-        if target_slot == -1:
-            self.report({'ERROR'}, "No free model slots available.")
-            return {'CANCELLED'}
-
-        # --- Save selection ---
-        set_scene_value(scene, f"m_model_name_{target_slot}", self.model_name)
-        set_scene_value(scene, f"m_texture_mode_{target_slot}", self.choice)
-        set_scene_value(scene, f"m_texture_path_{target_slot}", self.texture_path_input)
-
-        # --- Single export path (no queue) ---
-        if not hasattr(scene, "m_models_prompt_queue"):
-            context.scene["skip_texture_prompt_once"] = True
-            bpy.ops.export_scene.revolt('EXEC_DEFAULT')
-            return {'FINISHED'}
-
-        # --- Queue continues ---
-        scene.m_models_prompt_index += 1
-        if scene.m_models_prompt_index < len(scene.m_models_prompt_queue):
-            next_model = scene.m_models_prompt_queue[scene.m_models_prompt_index]
-            bpy.ops.wm.prompt_texture_prefix_model('INVOKE_DEFAULT', model_name=next_model)
-        else:
-            del scene.m_models_prompt_queue
-            del scene.m_models_prompt_index
-            context.scene["skip_texture_prompt_once"] = True
-            bpy.ops.export_scene.revolt('EXEC_DEFAULT')
-
-        return {'FINISHED'}
+    choice: bpy.props.EnumProperty(items=model_settings.MODES[1:], default='LEVEL_TEXTURES')
+    texture_path_input: bpy.props.StringProperty()
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self)
+        return bpy.ops.object.mark_as_model('INVOKE_DEFAULT')
+
+    def execute(self, context):
+        obj = context.active_object
+        if obj is None or obj.type != 'MESH':
+            return {'CANCELLED'}
+        path = self.texture_path_input.strip()
+        prefix = model_settings.basename(path).lower() if self.choice == 'LEVEL_TEXTURES' else ''
+        if self.choice == 'LEVEL_TEXTURES' and not get_scene_value(context.scene, 'level_texture_base', ''):
+            set_scene_value(context.scene, 'level_texture_base', prefix)
+        model_settings.store(obj, dict(mode=self.choice,
+            prefix='' if prefix == get_scene_value(context.scene, 'level_texture_base', '') else prefix,
+            folder=path if self.choice == 'LEVEL_TEXTURES' and ('/' in path or '\\' in path) else '',
+            file=path if self.choice == 'TEXTURE_NAME' else ''))
+        obj.is_model = True
+        return {'FINISHED'}
+
 
 class RVIO_OT_ReadCarParameters(bpy.types.Operator):
     bl_idname = "rvio.read_car_parameters"
@@ -797,20 +730,6 @@ class RVIO_OT_ReadCarParameters(bpy.types.Operator):
 
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
-
-class ButtonReExport(bpy.types.Operator):
-    bl_idname = "export_scene.revolt_redo"
-    bl_label = "Re-Export"
-    bl_description = "Redo the same export again"
-
-    def execute(self, context):
-        scene = context.scene
-        filepath = context.scene.last_exported_filepath
-        format_type = context.scene.last_exported_format
-        if not filepath or not format_type:
-            self.report({'WARNING'}, "No file path or format saved for re-export.")
-            return {'CANCELLED'}
-        return exec_export(filepath, format_type, context)
 
 """
 HELPERS -----------------------------------------------------------------------
@@ -919,6 +838,10 @@ class TexturesSave(bpy.types.Operator, ImportHelper):
 
     filename_ext = ""  # We just use the directory
 
+    directory: bpy.props.StringProperty(name="Output Folder", subtype='DIR_PATH')
+    filter_folder: bpy.props.BoolProperty(default=True, options={'HIDDEN'})
+    filemode: bpy.props.IntProperty(default=9, options={'HIDDEN'})
+
     filter_glob: bpy.props.StringProperty(
         default="*", options={'HIDDEN'}
     )
@@ -948,11 +871,34 @@ class TexturesSave(bpy.types.Operator, ImportHelper):
         min=0
     )
 
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = False
+        layout.use_property_decorate = False
+        col = layout.column(align=True)
+        col.label(text="Texture base (optional)")
+        col.prop(self, "texture_base", text="")
+        layout.prop(self, "auto_fix", text="Rename materials")
+        layout.prop(self, "numbered_names", text="Numbered names")
+        if self.numbered_names:
+            col = layout.column(align=True)
+            col.label(text="Start index")
+            col.prop(self, "start_index", text="")
+
     def execute(self, context):
-        selected_path = self.filepath
-        directory = selected_path if os.path.isdir(selected_path) else os.path.dirname(selected_path)
+        self.texture_base = self.texture_base.strip().lower()
+        if self.texture_base:
+            set_scene_value(context.scene, 'level_texture_base', self.texture_base)
+        selected_path = self.directory or self.filepath
+        if not selected_path:
+            self.report({'ERROR'}, "Choose an output folder for the textures.")
+            return {'CANCELLED'}
+        selected_path = os.path.normpath(bpy.path.abspath(os.path.expanduser(selected_path)))
+        directory = selected_path
+        if not self.directory and not os.path.isdir(directory):
+            directory = os.path.dirname(selected_path)
         if not os.path.isdir(directory):
-            self.report({'ERROR'}, "Invalid directory selected.")
+            self.report({'ERROR'}, f"Output folder does not exist: {directory}")
             return {'CANCELLED'}
 
         renamed = 0
@@ -964,7 +910,7 @@ class TexturesSave(bpy.types.Operator, ImportHelper):
         # Collect used images
         used_images = [
             image for image in bpy.data.images
-            if image.source == 'FILE' and image.users > 0
+            if image.source in {'FILE', 'GENERATED'} and image.users > 0
         ]
         if not used_images:
             self.report({'INFO'}, "No image textures to export.")
@@ -1026,7 +972,7 @@ class TexturesSave(bpy.types.Operator, ImportHelper):
                 target_name = None
                 for node in mat.node_tree.nodes:
                     if node.type == 'TEX_IMAGE' and node.image and node.image in filenames_by_image:
-                        target_name = filenames_by_image[node.image]
+                        target_name = common.texture_material_name(mat, filenames_by_image[node.image])
                         break
 
                 if target_name is None:
@@ -1046,8 +992,8 @@ class TexturesSave(bpy.types.Operator, ImportHelper):
                     continue
                 for node in mat.node_tree.nodes:
                     if node.type == 'TEX_IMAGE' and node.image and node.image in filenames_by_image:
-                        expected = filenames_by_image[node.image]
-                        if mat.name != expected:
+                        expected = common.texture_material_name(mat, filenames_by_image[node.image])
+                        if re.sub(r'\.\d{3,}$', '', mat.name) != expected:
                             self.report({'WARNING'}, f"Material '{mat.name}' does not match '{expected}'. Enable Auto-Rename to fix.")
                             return {'CANCELLED'}
                         break
@@ -1060,27 +1006,22 @@ class TexturesSave(bpy.types.Operator, ImportHelper):
             filename = filenames_by_image[image]
             dst_path = os.path.join(directory, filename)
 
+            orig_format = image.file_format
             try:
-                orig_path = image.filepath_raw
-                orig_format = image.file_format
-
-                image.filepath_raw = dst_path
                 image.file_format = 'BMP'
-                image.save_render(dst_path)
-
-                image.filepath_raw = orig_path
-                image.file_format = orig_format
-                image.reload()
-
+                # save_render uses the scene's render format, which may be PNG.
+                image.save(filepath=dst_path, save_copy=True)
                 saved += 1
             except Exception as e:
                 self.report({'ERROR'}, f"Failed to save '{image.name}': {e}")
-                continue
+            finally:
+                image.file_format = orig_format
 
         self.report({'INFO'}, f"Saved {saved} textures to: {directory}")
-        return {'FINISHED'}
+        return {'FINISHED'} if saved else {'CANCELLED'}
 
     def invoke(self, context, event):
+        self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
@@ -1097,16 +1038,11 @@ class TexturesRename(bpy.types.Operator):
     )
 
     def invoke(self, context, event):
+        self.base_name = get_scene_value(context.scene, 'level_texture_base', '')
         return context.window_manager.invoke_props_dialog(self)
 
     def index_to_suffix(self, index: int) -> str:
-        # 0->a, 25->z, 26->aa, 27->ab, ...
-        index += 1
-        s = ""
-        while index > 0:
-            index, r = divmod(index - 1, 26)
-            s = chr(ord('a') + r) + s
-        return s
+        return int_to_texture(index, "")[:-4]
 
     def valid_image(self, img: bpy.types.Image) -> bool:
         if not img:
@@ -1141,6 +1077,9 @@ class TexturesRename(bpy.types.Operator):
         return [img for img in bpy.data.images if self.valid_image(img)]
 
     def execute(self, context):
+        self.base_name = self.base_name.strip().lower()
+        if self.base_name:
+            set_scene_value(context.scene, 'level_texture_base', self.base_name)
         if not self.base_name:
             self.report({'WARNING'}, "No base name provided")
             return {'CANCELLED'}
@@ -1204,6 +1143,7 @@ class TexturesRename(bpy.types.Operator):
                 if not uses_this_image:
                     continue
 
+                new_mat_name = common.texture_material_name(mat, f"{new_image_name}.bmp")
                 if mat.name != new_mat_name:
                     used_material_names.discard(mat.name)
                     final_mat_name = unique_material_name(new_mat_name)
@@ -1218,17 +1158,17 @@ class TexturesRename(bpy.types.Operator):
 class CopyWheelParams(bpy.types.Operator):
     bl_idname = "headers.copy_wheel_params"
     bl_label = "Copy Wheel Parameters"
-    bl_description = ("Copies wheel parameters to the clipboard. Wheels must be children of 'body' "
-                      "and named starting with 'wheel'.")
+    bl_description = ("Copies wheel parameters to the clipboard using imported car roles "
+                      "or traditional wheel names. Wheels must be parented to the car body.")
 
     def execute(self, context):
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
-            msg_box("Car body object named 'body' not found.", "ERROR")
+            msg_box("Car body not found. Select the car body or one of its parts.", "ERROR")
             return {'CANCELLED'}
 
         # Check if any children of body start with "wheel"
-        wheel_children = [child for child in body.children if child.name.lower().startswith("wheel")]
+        wheel_children = [child for child in body.children if is_part_kind(child, "wheel")]
         if not wheel_children:
             msg_box("No wheel objects found as children of 'body'.\nWheels must be child objects of body.", "WARNING")
             return {'CANCELLED'}
@@ -1253,13 +1193,13 @@ class AxleMessageBox(bpy.types.Operator):
     bl_options = {'REGISTER', 'INTERNAL'}
 
     def execute(self, context):
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
-            msg_box("Car body object named 'body' not found.", "ERROR")
+            msg_box("Car body not found. Select the car body or one of its parts.", "ERROR")
             return {'CANCELLED'}
 
         # Check for child named "axle" under body
-        axle_child = next((child for child in body.children if child.name.lower().startswith("axle")), None)
+        axle_child = next((child for child in body.children if is_part_kind(child, "axle")), None)
         if not axle_child:
             msg_box("Axle must be a child object of body.", "WARNING")
             return {'CANCELLED'}
@@ -1338,7 +1278,7 @@ class CopyAndRemoveAxles(bpy.types.Operator):
 
     def execute(self, context):
         # Retrieve the body object from the scene
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
             self.report({'ERROR'}, "Body object not found in the scene.")
             return {'CANCELLED'}
@@ -1375,13 +1315,13 @@ class SpringMessageBox(bpy.types.Operator):
     bl_options = {'REGISTER', 'INTERNAL'}
 
     def execute(self, context):
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
-            msg_box("Car body object named 'body' not found.", "ERROR")
+            msg_box("Car body not found. Select the car body or one of its parts.", "ERROR")
             return {'CANCELLED'}
 
         # Check for spring as a child of body
-        spring_child = next((child for child in body.children if child.name.lower().startswith("spring")), None)
+        spring_child = next((child for child in body.children if is_part_kind(child, "spring")), None)
         if not spring_child:
             msg_box("Spring must be a child object of body.", "WARNING")
             return {'CANCELLED'}
@@ -1460,7 +1400,7 @@ class CopyAndRemoveSprings(bpy.types.Operator):
 
     def execute(self, context):
         # Retrieve the body object from the scene
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
             self.report({'ERROR'}, "Body object not found in the scene.")
             return {'CANCELLED'}
@@ -1497,13 +1437,13 @@ class PinMessageBox(bpy.types.Operator):
     bl_options = {'REGISTER', 'INTERNAL'}
 
     def execute(self, context):
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
-            msg_box("Car body object named 'body' not found.", "ERROR")
+            msg_box("Car body not found. Select the car body or one of its parts.", "ERROR")
             return {'CANCELLED'}
 
         # Check for pin as a child of body
-        pin_child = next((child for child in body.children if child.name.lower().startswith("pin")), None)
+        pin_child = next((child for child in body.children if is_part_kind(child, "pin")), None)
         if not pin_child:
             msg_box("Pin must be a child object of body.", "WARNING")
             return {'CANCELLED'}
@@ -1582,7 +1522,7 @@ class CopyAndRemovePins(bpy.types.Operator):
 
     def execute(self, context):
         # Retrieve the body object from the scene
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
             self.report({'ERROR'}, "Body object not found in the scene.")
             return {'CANCELLED'}
@@ -1617,9 +1557,9 @@ class CopyAerialParams(bpy.types.Operator):
                       "with 'aerial' under 'body'.")
 
     def execute(self, context):
-        body = bpy.data.objects.get("body")
+        body = find_body()
         if not body:
-            msg_box("Car body object named 'body' not found.", "ERROR")
+            msg_box("Car body not found. Select the car body or one of its parts.", "ERROR")
             return {'CANCELLED'}
 
         # Check for aerial as a child of body
@@ -1639,58 +1579,33 @@ class CopyAerialParams(bpy.types.Operator):
 class AlignCarRevolt(bpy.types.Operator):
     bl_idname = "headers.align_car_to_revolt"
     bl_label = "Align Car to Re-Volt"
-    bl_description = ("Rotates the car so the vector from the car’s center to the 3D Cursor points to +Y "
-                      "(Re-Volt forward). Place the 3D Cursor at the front bumper center before running.")
+    bl_description = 'Align the car to +Y using its geometry; place the cursor toward the front side'
     bl_options = {'REGISTER', 'UNDO'}
 
+
     def execute(self, context):
-        obj = context.active_object
-        if not obj:
-            self.report({'ERROR'}, "Select the car (or any part of it) first.")
+        from .car_alignment import align_car
+        original_mode = context.object.mode if context.object else 'OBJECT'
+        try:
+            if original_mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode='OBJECT')
+            body = align_car(context)
+        except ValueError as exc:
+            self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
-
-        root = get_rig_root(obj)
-        objs = get_rig_objects(root)
-
-        center = rig_world_bbox_center(objs)
-        if center is None:
-            self.report({'ERROR'}, "Could not compute car bounding box center.")
-            return {'CANCELLED'}
-
-        cursor = context.scene.cursor.location.copy()
-        fwd = (cursor - center)
-        fwd.z = 0.0
-
-        if fwd.length < 1e-6:
-            self.report({'ERROR'}, "Cursor is too close to car center. Place it at the front bumper center.")
-            return {'CANCELLED'}
-
-        fwd.normalize()
-        target_fwd = BlenderVector((0, 1, 0))
-
-        # Rotate root so fwd -> +Y
-        rot = fwd.rotation_difference(target_fwd)
-
-        # Apply rotation in WORLD space by rotating matrix_world
-        mw = root.matrix_world.copy()
-        R = rot.to_matrix().to_4x4()
-        root.matrix_world = R @ mw
-
-        # Optional: snap tiny floating errors
-        context.view_layer.update()
-
-        self.report({'INFO'}, f"Aligned '{root.name}' so cursor points to +Y (Re-Volt forward).")
+        finally:
+            if original_mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode=original_mode)
+        self.report({'INFO'}, f"Aligned '{body.name}' and its car parts to +Y (Re-Volt forward).")
         return {'FINISHED'}
 
     def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self, width=420)
+        return context.window_manager.invoke_props_dialog(self, width=500)
 
     def draw(self, context):
-        layout = self.layout
-        layout.label(text="Place the 3D Cursor at the FRONT bumper center", icon='INFO')
-        layout.label(text="(between the front tires), then click OK.", icon='BLANK1')
-        layout.separator()
-        layout.label(text="Rule: Cursor defines where the car's nose should point.", icon='DOT')
+        self.layout.label(text='Place the 3D Cursor toward the FRONT end of the upright car.')
+        self.layout.label(text='It need not be centered: geometry determines the angle.')
+
 
 """
 INSTANCES -----------------------------------------------------------------------
@@ -1704,10 +1619,16 @@ class SetInstanceProperty(bpy.types.Operator):
     texture_base: bpy.props.StringProperty(
         name="Texture Base",
         description="Base name for level textures (e.g. 'elementary1')",
-        default="texture"
+        default=""
     )
 
     def execute(self, context):
+        self.texture_base = (self.texture_base or get_scene_value(context.scene, 'level_texture_base', '')).strip().lower()
+        if not self.texture_base:
+            self.report({'ERROR'}, 'Enter a track / texture base name.')
+            return {'CANCELLED'}
+        if self.texture_base:
+            set_scene_value(context.scene, 'level_texture_base', self.texture_base)
         for obj in context.selected_objects:
             if obj.type == 'MESH' and obj.mode == 'OBJECT':
 
@@ -1717,6 +1638,8 @@ class SetInstanceProperty(bpy.types.Operator):
 
                 # ✔ ID props can still be used for arbitrary data
                 obj["fin_texture_base"] = self.texture_base
+                if not obj.rv_model_filename:
+                    obj.rv_model_filename = model_settings.filename(obj, '.prm')
 
                 create_or_assign_env_material(obj)
 
@@ -1724,6 +1647,9 @@ class SetInstanceProperty(bpy.types.Operator):
         return {'FINISHED'}
 
     def invoke(self, context, event):
+        self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
+        if self.texture_base:
+            return self.execute(context)
         return context.window_manager.invoke_props_dialog(self)
 
 
@@ -1799,7 +1725,7 @@ class AddTrackZone(bpy.types.Operator):
     def execute(self, context):
         cursor_location = context.scene.cursor.location
         existing_zones = [obj for obj in bpy.data.objects if obj.get("is_track_zone")]
-        next_id = max([obj.get("track_zone_id", -1) for obj in existing_zones], default=-1) + 1
+        next_id = max((_track_zone_id(obj) for obj in existing_zones), default=-1) + 1
 
         obj = create_zone(next_id, cursor_location)
         obj.is_track_zone = True
@@ -2319,32 +2245,11 @@ def _is_pos_node_object(obj):
     return bool(obj and (getattr(obj, "is_pos_node", False) or obj.get("is_pos_node")))
 
 
-def _pos_node_objects(scene):
-    collection = bpy.data.collections.get("POS_NODES")
-    source = collection.objects if collection else scene.objects
-    return sorted(
-        [obj for obj in source if _is_pos_node_object(obj)],
-        key=lambda obj: int(getattr(obj, "pos_node_index", obj.get("pos_node_index", 0))),
-    )
-
-
-def _pos_node_index(obj):
-    return int(getattr(obj, "pos_node_index", obj.get("pos_node_index", 0)))
-
-
 def _pos_next_index(scene):
     existing = _pos_node_objects(scene)
     if not existing:
         return 0
     return max(_pos_node_index(obj) for obj in existing) + 1
-
-
-def _pos_connections(obj, attr_name, key_name):
-    values = list(getattr(obj, attr_name, obj.get(key_name, [-1, -1, -1, -1])))
-    values = [int(v) for v in values[:4]]
-    while len(values) < 4:
-        values.append(-1)
-    return values
 
 
 def _set_pos_connections(obj, prev_nodes=None, next_nodes=None):
@@ -2381,7 +2286,7 @@ def _pos_connection_slot(values, target_index, preferred_slot=0, replace=True):
 def _pos_has_outgoing_connection(obj):
     return any(
         value >= 0
-        for value in _pos_connections(obj, "pos_next_nodes", "pos_next_nodes")
+        for value in pos_connections(obj, "pos_next_nodes")
     )
 
 
@@ -2393,8 +2298,8 @@ def _update_view_layer(context):
 
 
 def _connect_pos_forward(source, target, alternate=False, replace=True):
-    source_next = _pos_connections(source, "pos_next_nodes", "pos_next_nodes")
-    target_prev = _pos_connections(target, "pos_prev_nodes", "pos_prev_nodes")
+    source_next = pos_connections(source, "pos_next_nodes")
+    target_prev = pos_connections(target, "pos_prev_nodes")
     preferred_slot = 1 if alternate else 0
     source_slot = _pos_connection_slot(source_next, _pos_node_index(target), preferred_slot, replace)
     target_slot = _pos_connection_slot(target_prev, _pos_node_index(source), preferred_slot, replace)
@@ -2409,7 +2314,7 @@ def _connect_pos_forward(source, target, alternate=False, replace=True):
 
 def _connect_pos_chain(created, append_tail=None, closed=False):
     if append_tail and created:
-        tail_next = _pos_connections(append_tail, "pos_next_nodes", "pos_next_nodes")
+        tail_next = pos_connections(append_tail, "pos_next_nodes")
         tail_next[0] = _pos_node_index(created[0])
         _set_pos_connections(append_tail, next_nodes=tail_next)
 
@@ -2434,47 +2339,49 @@ def _pos_node_center_world(obj):
     return obj.matrix_world.translation.copy()
 
 
-def _pos_start_ai_node(scene):
-    nodes = _ai_primary_nodes(scene)
-    if not nodes:
-        return None
-
-    by_index = {_ai_node_index(obj): obj for obj in nodes}
-    header_start = int(getattr(scene, "ai_nodes_start_node", scene.get("ai_nodes_start_node", -1)))
-    if header_start in by_index:
-        return by_index[header_start]
-
-    for obj in nodes:
-        if bool(getattr(obj, "ai_start_node", obj.get("ai_start_node", False))):
-            return obj
-
-    return nodes[0]
-
-
 def _pos_ordered_ai_primary_nodes(scene):
-    start = _pos_start_ai_node(scene)
-    nodes = _ai_primary_nodes(scene)
-    if start is None:
-        return nodes
-
+    """Trace forward FAN links. Never join separate paths by display name."""
+    nodes = _ai_node_objects(scene)
     by_index = {_ai_node_index(obj): obj for obj in nodes}
-    ordered = []
-    visited = set()
-    current_index = _ai_node_index(start)
+    if not nodes or len(by_index) != len(nodes):
+        return []
+    start = int(scene.ai_nodes_start_node)
+    if start not in by_index:
+        marked = [obj for obj in nodes if obj.ai_start_node]
+        starts = [obj for obj in nodes if not any(i in by_index for i in _ai_connections(obj)[:2])]
+        start = _ai_node_index(min(marked or starts or nodes, key=_ai_name_sort_key))
 
-    while current_index in by_index and current_index not in visited:
-        obj = by_index[current_index]
-        ordered.append(obj)
-        visited.add(current_index)
-        next_index = -1
-        for candidate in _ai_connections(obj)[2:4]:
-            if candidate in by_index and candidate not in visited:
-                next_index = candidate
-                break
-        current_index = next_index
+    def forward(index):
+        for target in _ai_connections(by_index[index])[2:4]:
+            if target not in by_index or target == index:
+                continue
+            obj = by_index[target]
+            # Imported branch metadata can extend beyond a merge. Follow
+            # slot 2 first, allowing slot 3 to complete an otherwise broken lap.
+            branch = _ai_is_branch_node(obj) or _ai_node_name_parts(obj)[1] != 0
+            if target == start or not branch or obj.get("ai_raw_record_hex"):
+                yield target
 
-    ordered.extend(obj for obj in nodes if _ai_node_index(obj) not in visited)
-    return ordered
+    # Prefer the primary edge, but backtrack through a split if that edge
+    # dead-ends or enters a sub-loop instead of returning to the start.
+    path = [start]
+    visited = {start}
+    stack = [iter(forward(start))]
+    open_path = []
+    while stack:
+        target = next(stack[-1], None)
+        if target is None:
+            if len(path) > len(open_path):
+                open_path = path.copy()
+            path.pop()
+            stack.pop()
+        elif target == start and len(path) >= 3:
+            return [by_index[i] for i in path]
+        elif target not in visited:
+            visited.add(target)
+            path.append(target)
+            stack.append(iter(forward(target)))
+    return [by_index[i] for i in open_path]
 
 
 def _pos_auto_density(scene):
@@ -2483,150 +2390,142 @@ def _pos_auto_density(scene):
     return 0.8 + ((value - 1.0) * 0.2)
 
 
-def _path_length(points):
-    if len(points) < 2:
-        return 0.0
-    return sum((points[i] - points[i - 1]).length for i in range(1, len(points)))
+def _pos_route_density(points, density, closed, entries):
+    """Keep actual corner anchors when changing density, including at the seam."""
+    points = list(points)
+    target = max(3 if closed else 2, round(len(points) * density))
+    if target > len(points):
+        edges = range(len(points) if closed else len(points) - 1)
+        longest = sorted(edges, key=lambda i: (points[(i + 1) % len(points)] - points[i]).length, reverse=True)
+        for i in sorted(longest[:target - len(points)], reverse=True):
+            mid = points[i].lerp(points[(i + 1) % len(points)], 0.5)
+            floor = _pos_nearby_floor(entries, mid)
+            points.insert(i + 1, floor if floor is not None else mid)
+    elif target < len(points):
+        # Remove the least significant interior bends first. Never shortcut
+        # through a barrier just to hit the requested node count.
+        while len(points) > target:
+            candidates = sorted(
+                (_point_line_distance(points[i], points[i - 1], points[(i + 1) % len(points)]), i)
+                for i in range(1, len(points) if closed else len(points) - 1)
+            )
+            remove = next((i for error, i in candidates if error <= 0.35 and _ratio_line_segment_clear(
+                entries, entries, points[i - 1], points[(i + 1) % len(points)], 12.0,
+            )), None)
+            if remove is None:
+                break
+            points.pop(remove)
+    return points
 
 
-def _resample_path_points(points, target_count):
-    if len(points) < 2 or target_count <= 0:
-        return points
+def _pos_nearby_floor(entries, point):
+    if not entries:
+        return None
+    # Keep stacked roads and jump sections on the AI-indicated level.
+    return _project_point_to_collision_floor_near(entries, point, height=1.6)
 
-    target_count = max(2, int(target_count))
-    if target_count == len(points):
-        return [point.copy() for point in points]
 
-    segment_lengths = [(points[i] - points[i - 1]).length for i in range(1, len(points))]
-    total_length = sum(segment_lengths)
-    if total_length <= 0.000001:
-        return [point.copy() for point in points[:target_count]]
+def _pos_ai_guides(nodes, entries):
+    guides = []
+    for obj in nodes:
+        ratio = _ai_node_current_ratio(obj, "ai_racing_ratio")
+        racing = _ai_node_ratio_point(obj, ratio)
+        floor = _pos_nearby_floor(entries, racing)
+        if entries and floor is None:
+            # Search only within this AI gate, not a nearby parallel track.
+            for alternate in (0.5, 0.25, 0.75):
+                floor = _pos_nearby_floor(entries, _ai_node_ratio_point(obj, alternate))
+                if floor is not None:
+                    break
+        guides.append(floor if floor is not None else racing)
+    return guides
 
-    result = [points[0].copy()]
-    segment_index = 0
-    segment_start_distance = 0.0
-    step = total_length / float(target_count - 1)
 
-    for sample_index in range(1, target_count - 1):
-        distance = step * sample_index
-        while (
-            segment_index < len(segment_lengths) - 1
-            and segment_start_distance + segment_lengths[segment_index] < distance
-        ):
-            segment_start_distance += segment_lengths[segment_index]
-            segment_index += 1
+def _pos_adjust_gate(nodes, guides, entries, i, j, closed):
+    """Move a kerb-side racing point inward only if its other link still fits."""
+    for index, other, offset in ((i, j, -1), (j, i, 1)):
+        neighbor = _ai_path_offset_index(index, offset, len(guides), closed)
+        obj = nodes[index]
+        ratio = _ai_node_current_ratio(obj, "ai_racing_ratio")
+        for weight in (0.25, 0.5, 1.0):
+            point = _ai_node_ratio_point(obj, ratio + (0.5 - ratio) * weight)
+            floor = _pos_nearby_floor(entries, point)
+            if floor is None or (floor - guides[index]).length < 0.01:
+                continue
+            if not _ratio_line_segment_clear(entries, entries, floor, guides[other], 12.0):
+                continue
+            if neighbor is not None and not _ratio_line_segment_clear(
+                entries, entries, floor, guides[neighbor], 12.0,
+            ):
+                continue
+            guides[index] = floor
+            return True
+    return False
 
-        segment_length = segment_lengths[segment_index]
-        if segment_length <= 0.000001:
-            result.append(points[segment_index + 1].copy())
+
+def _pos_ai_collision_path(nodes, guides, entries, zones, closed):
+    """Repair individual unsafe chords without smoothing away the AI route."""
+    if not entries:
+        return guides
+    # Finish any gate adjustments before inserting points, so that a change
+    # at the loop seam also reaches the first point in the output.
+    for i in range(len(guides) if closed else len(guides) - 1):
+        j = (i + 1) % len(guides)
+        if not _ratio_line_segment_clear(entries, entries, guides[i], guides[j], 12.0):
+            _pos_adjust_gate(nodes, guides, entries, i, j, closed)
+    points = []
+    zone_centers = [_track_zone_center_world(zone) for zone in zones]
+    for i, start in enumerate(guides):
+        points.append(start)
+        if i == len(guides) - 1 and not closed:
+            break
+        j = (i + 1) % len(guides)
+        end = guides[j]
+        length = (end - start).length
+        spacing = max(1.0, min(12.0, length))
+        if _ratio_line_segment_clear(entries, entries, start, end, spacing):
             continue
-        factor = (distance - segment_start_distance) / segment_length
-        result.append(points[segment_index].lerp(points[segment_index + 1], factor))
 
-    result.append(points[-1].copy())
-    return result
-
-
-def _resample_closed_path_points(points, target_count):
-    if len(points) < 2 or target_count <= 0:
-        return points
-
-    target_count = max(2, int(target_count))
-    segment_lengths = [
-        (points[(i + 1) % len(points)] - points[i]).length
-        for i in range(len(points))
-    ]
-    total_length = sum(segment_lengths)
-    if total_length <= 0.000001:
-        return [points[i % len(points)].copy() for i in range(target_count)]
-
-    result = []
-    segment_index = 0
-    segment_start_distance = 0.0
-    step = total_length / float(target_count)
-
-    for sample_index in range(target_count):
-        distance = step * sample_index
-        while (
-            segment_index < len(segment_lengths) - 1
-            and segment_start_distance + segment_lengths[segment_index] < distance
-        ):
-            segment_start_distance += segment_lengths[segment_index]
-            segment_index += 1
-
-        segment_length = segment_lengths[segment_index]
-        start = points[segment_index]
-        end = points[(segment_index + 1) % len(points)]
-        if segment_length <= 0.000001:
-            result.append(end.copy())
-            continue
-        factor = (distance - segment_start_distance) / segment_length
-        result.append(start.lerp(end, factor))
-
-    return result
-
-
-def _pos_automation_spacing_distance(scene, points=None):
-    source_points = points
-    if not source_points:
-        source_points = [_ai_point_from_object(obj) for obj in _pos_ordered_ai_primary_nodes(scene)]
-
-    if source_points and len(source_points) > 1:
-        base_spacing = _path_length(source_points) / float(len(source_points) - 1)
-    else:
-        base_spacing = 12.0
-
-    return max(0.5, base_spacing / _pos_auto_density(scene))
+        # A racing line can touch a kerb while the lane centers are clear.
+        # Try points near the middle of this gate pair and nearby selected
+        # zone centers before a small local search on the collision floor.
+        mid = start.lerp(end, 0.5)
+        candidates = [_ai_node_center_world(nodes[i]).lerp(_ai_node_center_world(nodes[j]), 0.5)]
+        candidates.extend(sorted(
+            (p for p in zone_centers if (p - mid).length < max(1.0, length * 0.65)),
+            key=lambda p: (p - mid).length,
+        )[:4])
+        side = _flat_normalized(BlenderVector((start.y - end.y, end.x - start.x, 0.0)))
+        for offset in (0.2, 0.4, 0.8, 1.6):
+            if offset <= length * 0.6:
+                candidates.extend((mid + side * offset, mid - side * offset))
+        options = []
+        for candidate in candidates:
+            floor = _pos_nearby_floor(entries, BlenderVector((candidate.x, candidate.y, mid.z)))
+            if floor is None or min((start - floor).length, (end - floor).length) < 0.05:
+                continue
+            if (start - floor).length + (end - floor).length > length * 1.65:
+                continue
+            if (_ratio_line_segment_clear(entries, entries, start, floor, spacing)
+                    and _ratio_line_segment_clear(entries, entries, floor, end, spacing)):
+                options.append(floor)
+        if options:
+            points.append(min(options, key=lambda p: (p - mid).length))
+        # Keep unsupported spans (including jumps) on the FAN. The operator
+        # selects any remaining unverified links after the density adjustment.
+    return points
 
 
 def _recalculate_pos_node_distances(scene, objects=None):
     if objects is None:
         objects = _pos_node_objects(scene)
-    if not objects:
-        scene.pos_nodes_total_dist = 0.0
-        return 0.0
-
-    start_index = int(getattr(scene, "pos_nodes_start_node", scene.get("pos_nodes_start_node", _pos_node_index(objects[-1]))))
-    by_index = {_pos_node_index(obj): obj for obj in objects}
-    reverse_order = []
-    visited = set()
-    current_index = start_index
-    while current_index in by_index and current_index not in visited:
-        reverse_order.append(current_index)
-        visited.add(current_index)
-        current_obj = by_index[current_index]
-        prev_candidates = [
-            idx for idx in _pos_connections(current_obj, "pos_prev_nodes", "pos_prev_nodes")
-            if idx in by_index and idx not in visited
-        ]
-        if not prev_candidates:
-            break
-        current_index = prev_candidates[0]
-
-    for obj in reversed(objects):
-        index = _pos_node_index(obj)
-        if index not in visited:
-            reverse_order.append(index)
-            visited.add(index)
-
-    running = 0.0
-    previous_obj = None
-    for index in reverse_order:
-        obj = by_index[index]
-        if previous_obj is not None:
-            running += to_revolt_scale((_pos_node_center_world(previous_obj) - _pos_node_center_world(obj)).length)
-        obj.pos_node_distance = float(running)
-        obj["pos_node_distance"] = float(running)
-        previous_obj = obj
-
-    start_obj = by_index.get(start_index)
-    if previous_obj is not None and start_obj is not None:
-        previous_index = _pos_node_index(previous_obj)
-        if previous_index in _pos_connections(start_obj, "pos_next_nodes", "pos_next_nodes"):
-            running += to_revolt_scale((_pos_node_center_world(previous_obj) - _pos_node_center_world(start_obj)).length)
-
-    scene.pos_nodes_total_dist = float(running)
-    return running
+    distances, total = pos_distances(objects, scene.pos_nodes_start_node)
+    for obj in objects:
+        distance = distances.get(_pos_node_index(obj), 0.0)
+        obj.pos_node_distance = distance
+        obj["pos_node_distance"] = distance
+    scene.pos_nodes_total_dist = total
+    return total
 
 
 class AddPosNode(bpy.types.Operator):
@@ -2713,15 +2612,6 @@ class ConnectPosPathToTarget(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _ai_point_from_object(obj):
-    if getattr(obj, "is_ai_node", False) or obj.get("is_ai_node"):
-        if obj.type == "MESH" and obj.data and len(obj.data.vertices) >= 2:
-            left = obj.matrix_world @ obj.data.vertices[0].co
-            right = obj.matrix_world @ obj.data.vertices[1].co
-            return (left + right) * 0.5
-    return obj.matrix_world.translation.copy()
-
-
 def _nearest_order(points, start_index=0):
     if not points:
         return []
@@ -2770,12 +2660,7 @@ def _collision_mesh_objects(scene):
         if obj.type != "MESH" or not obj.data or not obj.data.polygons:
             continue
         if (
-            getattr(obj, "is_ai_node", False)
-            or obj.get("is_ai_node")
-            or obj.get("is_ai_node_handle")
-            or obj.get("is_ai_route_visual")
-            or getattr(obj, "is_track_zone", False)
-            or obj.get("is_track_zone")
+            makeitgood.is_helper(obj)
             or obj.get("is_bbox")
             or obj.get("is_cube")
             or obj.get("is_bcube")
@@ -2793,70 +2678,17 @@ def _collision_mesh_objects(scene):
     return result
 
 
-def _automation_obstacle_mesh_objects(scene, floor_meshes):
-    floor_set = set(floor_meshes)
-    result = list(floor_meshes)
-    for obj in scene.objects:
-        if obj in floor_set or obj.type != "MESH" or not obj.data or not obj.data.polygons:
-            continue
-        source_path = str(obj.get("source_path", "")).lower()
-        name = obj.name.lower()
-        if not (
-            obj.get("is_ncp_collision")
-            or obj.get("fin_instance_collision_source")
-            or source_path.endswith(".ncp")
-            or ".ncp" in name
-        ):
-            continue
-        if (
-            getattr(obj, "is_ai_node", False)
-            or obj.get("is_ai_node")
-            or obj.get("is_ai_node_handle")
-            or obj.get("is_ai_route_visual")
-            or getattr(obj, "is_track_zone", False)
-            or obj.get("is_track_zone")
-            or obj.get("is_bbox")
-            or obj.get("is_cube")
-            or obj.get("is_bcube")
-        ):
-            continue
-        result.append(obj)
-    return result
-
-
 def _collision_bvh_entries(context, objects):
-    depsgraph = context.evaluated_depsgraph_get()
-    entries = []
-    for obj in objects:
-        try:
-            tree = BVHTree.FromObject(obj, depsgraph)
-        except Exception:
-            tree = None
-        if tree:
-            entries.append((obj, tree, obj.matrix_world.copy(), obj.matrix_world.inverted_safe()))
-    return entries
+    return route_collision.build_collision(context, objects)
 
 
 def _raycast_collision_bvhs(entries, origin, direction, distance):
-    best = None
-    for obj, tree, matrix, inverse in entries:
-        local_origin = inverse @ origin
-        local_direction = inverse.to_3x3() @ direction
-        if local_direction.length <= 0.000001:
-            continue
-        local_direction.normalize()
-        hit = tree.ray_cast(local_origin, local_direction, distance * 2.0)
-        if hit[0] is None:
-            continue
-        hit_local, normal_local, face_index, _hit_distance = hit
-        hit_world = matrix @ hit_local
-        world_distance = (hit_world - origin).length
-        if world_distance > distance:
-            continue
-        normal_world = (matrix.to_3x3() @ normal_local).normalized()
-        if best is None or world_distance < best[3]:
-            best = (hit_world, normal_world, face_index, world_distance, obj)
-    return best
+    if not entries:
+        return None
+    point, normal, index, length = entries.surface.ray_cast(origin, direction, distance)
+    if point is None:
+        return None
+    return point, normal, index, length
 
 
 def _raycast_collision_bvhs_all(entries, origin, direction, distance, max_hits=16):
@@ -2868,12 +2700,12 @@ def _raycast_collision_bvhs_all(entries, origin, direction, distance, max_hits=1
         hit = _raycast_collision_bvhs(entries, current_origin, direction, remaining)
         if not hit:
             break
-        hit_world, normal_world, face_index, world_distance, obj = hit
+        world_distance = hit[3]
         if world_distance < min_step:
             current_origin = current_origin + direction * min_step
             remaining -= min_step
             continue
-        hits.append((hit_world, normal_world, face_index, world_distance, obj))
+        hits.append(hit)
         advance = world_distance + min_step
         remaining -= advance
         if remaining <= min_step:
@@ -2887,31 +2719,15 @@ def _project_point_to_collision_floor(entries, point, height=120.0):
     hit = _raycast_collision_bvhs(entries, origin, BlenderVector((0.0, 0.0, -1.0)), height * 2.0)
     if not hit:
         return None
-    hit_world, normal_world, _face_index, _distance, _obj = hit
+    hit_world, normal_world, _face_index, _distance = hit
     if normal_world.z < 0.25:
         return None
     return hit_world
 
 
 def _project_point_to_collision_floor_near(entries, point, height=18.0):
-    hits = _raycast_collision_bvhs_all(
-        entries,
-        point + BlenderVector((0.0, 0.0, height * 0.5)),
-        BlenderVector((0.0, 0.0, -1.0)),
-        height,
-    )
-    candidates = []
-    for hit_world, normal_world, face_index, distance, obj in hits:
-        if normal_world.z < 0.25:
-            continue
-        if abs(hit_world.z - point.z) > height:
-            continue
-        candidates.append((abs(hit_world.z - point.z), distance, hit_world, normal_world, face_index, obj))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    hit_world = candidates[0][2]
-    return hit_world
+    hit = _project_point_to_collision_floor_near_hit(entries, point, height)
+    return hit[0] if hit else None
 
 
 def _project_point_to_collision_floor_near_hit(entries, point, height=18.0):
@@ -2921,18 +2737,14 @@ def _project_point_to_collision_floor_near_hit(entries, point, height=18.0):
         BlenderVector((0.0, 0.0, -1.0)),
         height,
     )
-    candidates = []
-    for hit_world, normal_world, face_index, distance, obj in hits:
-        if normal_world.z < 0.25:
+    best = None
+    for hit, normal, _face, distance in hits:
+        if normal.z < 0.25:
             continue
-        if abs(hit_world.z - point.z) > height:
-            continue
-        candidates.append((abs(hit_world.z - point.z), distance, hit_world, normal_world, face_index, obj))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    hit_world, normal_world = candidates[0][2], candidates[0][3]
-    return hit_world, normal_world
+        key = (abs(hit.z - point.z), distance)
+        if best is None or key < best[0]:
+            best = (key, hit, normal)
+    return best[1:] if best else None
 
 
 def _world_bbox_bounds(obj):
@@ -2979,6 +2791,16 @@ def _track_zone_collision_floor_candidates(entries, zone):
     ray_distance = max(1.0, (max_z - min_z) + margin * 2.0)
     samples = [(center.x, center.y)]
 
+    # A world-axis grid can miss an entire narrow, diagonally rotated zone.
+    # Include the two local center lines before sampling the wider footprint.
+    basis = zone.matrix_world.to_3x3()
+    for axis in (0, 1):
+        span = basis.col[axis]
+        extent = max(c[axis] for c in zone.bound_box) - min(c[axis] for c in zone.bound_box)
+        for factor in (-0.45, -0.3, -0.15, 0.15, 0.3, 0.45):
+            point = center + span * (extent * factor)
+            samples.append((point.x, point.y))
+
     for factor in (0.18, -0.18, 0.32, -0.32, 0.44, -0.44, 0.49, -0.49):
         samples.append((center.x + (max_x - min_x) * factor, center.y))
         samples.append((center.x, center.y + (max_y - min_y) * factor))
@@ -3001,7 +2823,7 @@ def _track_zone_collision_floor_candidates(entries, zone):
                 BlenderVector((0.0, 0.0, -1.0)),
                 ray_distance,
             )
-            for hit_world, normal_world, _face_index, _distance, _obj in hits:
+            for hit_world, normal_world, _face_index, _distance in hits:
                 if normal_world.z < 0.25:
                     continue
                 if hit_world.z < min_z - margin or hit_world.z > max_z + margin:
@@ -3026,7 +2848,7 @@ def _track_zone_collision_floor_point(entries, zone):
 
 
 def _track_zone_id(obj):
-    return int(getattr(obj, "track_zone_id", obj.get("track_zone_id", 0)))
+    return int(makeitgood.setting(obj, "track_zone_id"))
 
 
 def _rotate_track_zone_ids_for_active(selected_ids, active_zone):
@@ -3038,12 +2860,45 @@ def _rotate_track_zone_ids_for_active(selected_ids, active_zone):
     if active_id not in selected_ids:
         return selected_ids, False
     active_index = selected_ids.index(active_id)
-    return selected_ids[active_index:] + selected_ids[:active_index], active_index != 0
+    return selected_ids[active_index:] + selected_ids[:active_index], True
 
 
-def _rotate_track_zone_ids_for_anchor(by_id, selected_ids, anchor_point, floor_entries, obstacle_entries, spacing):
+def _lap_start_zone_index(by_id, selected_ids, anchor):
+    """Split the ordered lap where the seed crosses a zone, even on a steep hill."""
+    matches = []
+    for i, zone_id in enumerate(selected_ids):
+        for zone, _ in by_id[zone_id]:
+            # Test the oriented box. World bounds can include a different deck.
+            local = zone.matrix_world.inverted_safe() @ anchor
+            if not all(min(p[k] for p in zone.bound_box) <= local[k] <= max(p[k] for p in zone.bound_box)
+                       for k in range(3)):
+                continue
+            center = _track_zone_center_world(zone)
+            matches.append(((center - anchor).length_squared, i, center))
+    if not matches:
+        return None
+
+    _, i, center = min(matches, key=lambda match: match[0])
+
+    def neighbor(index):
+        zones = by_id[selected_ids[index % len(selected_ids)]]
+        return min((_track_zone_center_world(z) for z, _ in zones), key=lambda p: (p - center).length_squared)
+
+    # If we already passed the center, visit it on the return to the seed.
+    direction = neighbor(i + 1) - neighbor(i - 1)
+    if (anchor - center).dot(direction) > 0:
+        i = (i + 1) % len(selected_ids)
+    return i
+
+
+def _rotate_track_zone_ids_for_anchor(by_id, selected_ids, anchor_point, floor_entries, obstacle_entries, spacing, closed=False):
     if anchor_point is None or not selected_ids:
         return selected_ids, False
+
+    if closed and len(selected_ids) >= 3:
+        index = _lap_start_zone_index(by_id, selected_ids, anchor_point)
+        if index is not None:
+            return selected_ids[index:] + selected_ids[:index], index != 0
 
     best = None
     for order, zone_id in enumerate(selected_ids):
@@ -3064,7 +2919,7 @@ def _rotate_track_zone_ids_for_anchor(by_id, selected_ids, anchor_point, floor_e
                 floor_entries=floor_entries,
                 spacing=spacing,
             ) + order * 0.001
-            if len(selected_ids) > 1:
+            if len(selected_ids) > 1 and (point - anchor_point).length > 0.15:
                 next_id = selected_ids[(order + 1) % len(selected_ids)]
                 next_best = None
                 for _next_zone, next_points in by_id[next_id]:
@@ -3122,9 +2977,13 @@ def _track_zone_candidate_order_score(
     spacing=None,
 ):
     distance = (point - previous_point).length
-    blocked = _collision_segment_blocked(obstacle_entries, previous_point, point)
+    clearance_penalty = 0.0
     if floor_entries is not None and spacing is not None:
-        blocked = blocked or not _collision_path_segment_clear(floor_entries, obstacle_entries, previous_point, point, spacing)
+        width = _collision_corridor_width(floor_entries, obstacle_entries, previous_point, point, spacing)
+        blocked = not width
+        clearance_penalty = (_ROAD_HALF_WIDTHS[0] - width) * 12.0
+    else:
+        blocked = _collision_segment_blocked(obstacle_entries, previous_point, point)
     vertical = abs(point.z - previous_point.z)
     horizontal = BlenderVector((point.x - previous_point.x, point.y - previous_point.y, 0.0)).length
     slope_penalty = vertical * 14.0
@@ -3149,7 +3008,7 @@ def _track_zone_candidate_order_score(
                 direction_penalty += distance * (0.15 - dot) * 0.55 + 2.0
             if dot < -0.25:
                 direction_penalty += 10.0
-    return distance + slope_penalty + direction_penalty + (100000.0 if blocked else 0.0)
+    return distance + slope_penalty + direction_penalty + clearance_penalty + (100000.0 if blocked else 0.0)
 
 
 def _best_track_zone_candidate_point(
@@ -3320,7 +3179,7 @@ def _track_zone_chart_floor_sample(floor_entries, zone, sample_x, sample_y, boun
         max(1.0, (max_z - min_z) + margin * 2.0),
     )
     best = None
-    for hit_world, normal_world, _face_index, _distance, _obj in hits:
+    for hit_world, normal_world, _face_index, _distance in hits:
         if normal_world.z < 0.45:
             continue
         if hit_world.z < min_z - margin or hit_world.z > max_z + margin:
@@ -3337,11 +3196,11 @@ def _track_zone_navigation_chart(floor_entries, obstacle_entries, zones, candida
     sample_keys = set()
     grid_step = max(2.7, min(spacing * 0.32, 4.4))
 
-    for zone in zones:
-        zone_id = _track_zone_id(zone)
-        for point in candidate_points_by_zone.get(zone_id, ())[:64]:
+    for candidates in candidate_points_by_zone.values():
+        for point in candidates:
             _track_zone_chart_add_sample(samples, sample_keys, point)
 
+    for zone in zones:
         bounds = _world_bbox_bounds(zone)
         min_x, max_x, min_y, max_y, _min_z, _max_z = bounds
         center = _track_zone_center_world(zone)
@@ -3374,9 +3233,16 @@ def _track_zone_navigation_chart(floor_entries, obstacle_entries, zones, candida
         return None
 
     max_samples = 3400
-    if len(samples) > max_samples:
-        stride = max(1, int(math.ceil(len(samples) / max_samples)))
-        samples = samples[::stride]
+    # Taking every Nth point from a rectangular grid can erase entire rows
+    # of road and disconnect a perfectly drivable ramp. Thin dense clusters
+    # in space, keeping the different floors of an overpass separate.
+    cell = grid_step * 0.5
+    while len(samples) > max_samples:
+        cells = {}
+        for point in samples:
+            cells.setdefault(tuple(round(v / cell) for v in point), point)
+        samples = list(cells.values())
+        cell *= 1.25
 
     max_edge = max(grid_step * 1.85, spacing * 0.55)
     cell_size = max_edge
@@ -3386,7 +3252,6 @@ def _track_zone_navigation_chart(floor_entries, obstacle_entries, zones, candida
         cells.setdefault(cell, []).append(index)
 
     neighbors = {index: [] for index in range(len(samples))}
-    edge_cache = set()
     for index, point in enumerate(samples):
         cell_x = int(math.floor(point.x / cell_size))
         cell_y = int(math.floor(point.y / cell_size))
@@ -3395,18 +3260,23 @@ def _track_zone_navigation_chart(floor_entries, obstacle_entries, zones, candida
                 for other in cells.get((cell_x + dx, cell_y + dy), ()):
                     if other <= index:
                         continue
-                    key = (index, other)
-                    if key in edge_cache:
-                        continue
-                    edge_cache.add(key)
                     other_point = samples[other]
                     distance = (other_point - point).length
                     if distance > max_edge:
                         continue
-                    if not _collision_path_segment_clear(floor_entries, obstacle_entries, point, other_point, spacing):
+                    width = _collision_corridor_width(floor_entries, obstacle_entries, point, other_point, spacing)
+                    if not width:
                         continue
+                    # Prefer an open lane to a slightly shorter line that
+                    # squeezes between props. Keep narrow passages usable.
+                    if width < _ROAD_HALF_WIDTHS[0]:
+                        penalty = 0.8
+                    elif _collision_segment_blocked(obstacle_entries, point, other_point, half_width=2.2):
+                        penalty = 0.30
+                    else:
+                        penalty = 0.0
                     vertical = abs(other_point.z - point.z)
-                    cost = distance + vertical * 2.4
+                    cost = distance * (1.0 + penalty) + vertical * 2.4
                     neighbors[index].append((other, cost))
                     neighbors[other].append((index, cost))
 
@@ -3438,6 +3308,165 @@ def _chart_attachment_candidates(chart, floor_entries, obstacle_entries, point, 
         if len(attachments) >= 12:
             break
     return attachments
+
+
+def _bridge_chart_frontiers(chart, reached, gate, floors, obstacles, spacing):
+    """Retry a failed transition locally from both sides of the gap."""
+    samples, neighbors = chart["samples"], chart["neighbors"]
+    # Look back a few links from the target zone. The gap may be at the
+    # entrance to a passage, well before the first candidate in that zone.
+    reverse = set(gate)
+    rim = set(gate)
+    for _ in range(6):
+        rim = {j for i in rim for j, _ in neighbors[i] if j not in reverse and j not in reached}
+        reverse.update(rim)
+    tree = mathutils.kdtree.KDTree(len(reached))
+    for i in reached:
+        tree.insert(samples[i], i)
+    tree.balance()
+    pairs = []
+    for j in reverse:
+        for _, i, distance in tree.find_n(samples[j], 5):
+            if distance <= spacing * 1.8 and abs(samples[i].z - samples[j].z) <= 1.0 + distance * 0.6:
+                pairs.append((distance, i, j))
+    # A missing grid row can be crossed directly, but two points separated
+    # by a wall need a finer local search. Limit expensive attempts.
+    added = 0
+    for distance, i, j in sorted(pairs):
+        if _collision_path_segment_clear(floors, obstacles, samples[i], samples[j], spacing):
+            cost = distance + abs(samples[i].z - samples[j].z) * 2.4
+            neighbors[i].append((j, cost))
+            neighbors[j].append((i, cost))
+            added += 1
+            if added >= 12:
+                break
+    if added:
+        return True
+    tried = []
+    for _, i, j in sorted(pairs):
+        center = (samples[i] + samples[j]) * 0.5
+        if any((center - point).length < 2.0 for point in tried):
+            continue
+        tried.append(center)
+        detour = _grid_detour_points_around_segment(floors, obstacles, samples[i], samples[j], spacing, fine=True)
+        if detour:
+            indices = [i]
+            for point in detour:
+                indices.append(len(samples))
+                neighbors[len(samples)] = []
+                samples.append(point)
+            indices.append(j)
+            for previous, index in zip(indices, indices[1:]):
+                delta = samples[index] - samples[previous]
+                step = delta.length + abs(delta.z) * 2.4
+                neighbors[previous].append((index, step))
+                neighbors[index].append((previous, step))
+            return True
+        if len(tried) >= 4:
+            break
+    return False
+
+
+def _advance_zone_search(chart, paths, gate, spacing):
+    samples = chart["samples"]
+    costs = {i: cost for i, (cost, _, _) in paths.items()}
+    heap = [(cost, i) for i, cost in costs.items()]
+    heapq.heapify(heap)
+    links = {i: link for i, (_, link, _) in paths.items()}
+    visited = {i: mask for i, (_, _, mask) in paths.items()}
+    legs = {i: (i, 0.0) for i in paths}
+    paths = {}
+    while heap:
+        cost, i = heapq.heappop(heap)
+        if cost != costs[i]:
+            continue
+        if i in gate:
+            paths[i] = (cost + gate[i], links[i], visited[i])
+            if len(paths) == len(gate):
+                break
+        for other, step in chart["neighbors"][i]:
+            new_cost = cost + step
+            if new_cost >= costs.get(other, math.inf) or visited[i] & (1 << other):
+                continue
+            origin, length = legs[i]
+            length += (samples[i] - samples[other]).length
+            if not _local_detour(length, (samples[origin] - samples[other]).length, spacing):
+                continue
+            costs[other] = new_cost
+            links[other] = (other, links[i])
+            visited[other] = visited[i] | (1 << other)
+            legs[other] = (origin, length)
+            heapq.heappush(heap, (new_cost, other))
+    return paths, costs
+
+
+def _chart_zone_route(chart, by_id, selected_ids, anchor, closed, floor_entries, obstacle_entries, spacing):
+    """Find a connected walk through the zones in order, including alternative zones."""
+    samples = chart["samples"]
+    indices = {_point_key(p): i for i, p in enumerate(samples)}
+    gates = []
+    for zone_id in selected_ids:
+        gate = {}
+        for zone, candidates in by_id[zone_id]:
+            center = _track_zone_center_world(zone)
+            bounds = _world_bbox_bounds(zone)
+            radius = max(1.0, (bounds[1] - bounds[0]) * 0.5, (bounds[3] - bounds[2]) * 0.5)
+            for point in candidates[:64]:
+                index = indices.get(_point_key(point))
+                if index is None:
+                    continue
+                # Allow small lateral adjustments around the zone center, but
+                # make cutting across the inner edge of a turn expensive.
+                delta = point - center
+                penalty = 3.0 * (delta.x ** 2 + delta.y ** 2) / radius
+                gate[index] = min(gate.get(index, math.inf), penalty)
+        if not gate:
+            return []
+        gates.append(gate)
+
+    if anchor is not None:
+        starts = dict(_chart_attachment_candidates(chart, floor_entries, obstacle_entries, anchor, spacing))
+        if not starts:
+            return []
+        if closed:
+            gates.append(starts)
+    else:
+        starts = gates.pop(0)
+
+    # Each stage is a multi-source shortest path. Keep all reachable exits
+    # until we know the cost of the next turn. Parent links share prefixes.
+    # Keep a sample bitset per prefix. A blocked transition must not send
+    # the search backwards through finished zones or around another lap.
+    paths = {i: (cost, (i, None), 1 << i) for i, cost in starts.items()}
+    for gate in gates:
+        previous = paths
+        paths, reached = _advance_zone_search(chart, previous, gate, spacing)
+        if not paths and _bridge_chart_frontiers(chart, reached, gate, floor_entries, obstacle_entries, spacing):
+            paths, _ = _advance_zone_search(chart, previous, gate, spacing)
+        if not paths:
+            return []
+
+    _, link, _ = min(paths.values(), key=lambda item: item[0])
+    chain = []
+    while link:
+        i, link = link
+        chain.append(samples[i])
+    chain.reverse()
+    if anchor is not None:
+        chain.insert(0, anchor)
+        if closed:
+            chain.append(anchor)
+    chain = _simplify_detour_chain(chain, spacing, floor_entries, obstacle_entries)
+    if anchor is None:
+        return chain
+    # The caller adds the user's starting node at the ends of the route.
+    return chain[1:-1] if closed else chain[1:]
+
+
+def _local_detour(length, direct, spacing):
+    # Allow a hairpin around an island, but not a trip around the track to
+    # join two nearby points on opposite sides of a wall.
+    return length <= max(2.5 * direct, direct + 2.5 * spacing)
 
 
 def _charted_points_between(floor_entries, obstacle_entries, chart, start, end, spacing):
@@ -3506,10 +3535,10 @@ def _charted_points_between(floor_entries, obstacle_entries, chart, start, end, 
 
     direct_distance = (end - start).length
     chain_distance = sum((b - a).length for a, b in zip([start] + chain, chain + [end]))
-    if direct_distance > 0.001 and chain_distance > max(direct_distance * 8.0, direct_distance + spacing * 10.0):
+    if not _local_detour(chain_distance, direct_distance, spacing):
         return []
 
-    return _simplify_detour_chain([start] + chain + [end], spacing)[1:-1]
+    return _simplify_detour_chain([start] + chain + [end], spacing, floor_entries, obstacle_entries)[1:-1]
 
 
 def _repair_track_zone_route_segments(floor_entries, obstacle_entries, ordered, spacing, candidate_points_by_zone=None, chart=None):
@@ -3564,6 +3593,7 @@ def _ordered_selected_track_zone_points(
     active_zone=None,
     anchor_point=None,
     spacing=4.0,
+    closed=False,
 ):
     candidates = []
     missing_floor = []
@@ -3586,32 +3616,42 @@ def _ordered_selected_track_zone_points(
     selected_ids = sorted(by_id)
     selected_ids, rotated_to_active = _rotate_track_zone_ids_for_active(selected_ids, active_zone)
     if not rotated_to_active:
-        selected_ids, rotated_to_active = _rotate_track_zone_ids_for_anchor(
+        selected_ids, _ = _rotate_track_zone_ids_for_anchor(
             by_id,
             selected_ids,
             anchor_point,
             floor_entries,
             obstacle_entries,
             spacing,
+            closed=closed,
         )
 
-    ordered = _track_zone_sequence_beam(
-        by_id,
-        selected_ids,
-        anchor_point,
-        obstacle_entries,
-        floor_entries,
-        spacing,
-    )
+    # Estimate connectivity before committing to one point per zone. The
+    # straightest local choice may be on an isolated deck or inside a barrier.
+    direct = [by_id[zone_id][0][1][0] for zone_id in selected_ids]
+    if anchor_point is not None:
+        direct.insert(0, anchor_point)
+        if closed:
+            direct.append(anchor_point)
+    chart = None
+    if any(not _collision_path_segment_clear(floor_entries, obstacle_entries, a, b, spacing)
+           for a, b in zip(direct, direct[1:])):
+        chart = _track_zone_navigation_chart(
+            floor_entries, obstacle_entries, zones, candidate_points_by_zone, spacing,
+        )
+        if chart:
+            path = _chart_zone_route(
+                chart, by_id, selected_ids, anchor_point, closed, floor_entries, obstacle_entries, spacing,
+            )
+            if len(path) >= 2:
+                return path, missing_floor, len(candidates) - len(selected_ids), rotated_to_active
 
-    ordered_count = len(ordered)
-    chart = _track_zone_navigation_chart(
-        floor_entries,
-        obstacle_entries,
-        zones,
-        candidate_points_by_zone,
-        spacing,
+    # Direct routes and disconnected charts retain local selection and fine
+    # gap recovery, including narrow passages missed by the coarser graph.
+    ordered = _track_zone_sequence_beam(
+        by_id, selected_ids, anchor_point, obstacle_entries, floor_entries, spacing,
     )
+    ordered_count = len(ordered)
     ordered = _insert_track_zone_overlap_points(floor_entries, obstacle_entries, ordered, spacing=spacing)
     ordered = _repair_track_zone_route_segments(
         floor_entries,
@@ -3671,7 +3711,6 @@ def _path_corner_support_points(floor_entries, obstacle_entries, points, spacing
             continue
 
         offset = min(spacing * 0.35, incoming_len * 0.35, outgoing_len * 0.35)
-        offset = max(0.25, offset)
         candidates = [point]
 
         if dot < 0.72:
@@ -3684,7 +3723,7 @@ def _path_corner_support_points(floor_entries, obstacle_entries, points, spacing
                 )
                 direct_into_corner = _collision_path_segment_clear(floor_entries, obstacle_entries, prev_point, point, spacing)
                 if approach_chain and (not direct_into_corner or dot < 0.35):
-                    candidates.append(approach)
+                    candidates.insert(0, approach_floor)
             candidates.append(point + outgoing * offset)
 
         for candidate in candidates:
@@ -3708,158 +3747,101 @@ def _path_corner_support_points(floor_entries, obstacle_entries, points, spacing
     return _dedupe_path_points(result, threshold=0.08, closed=closed)
 
 
-def _collision_segment_blocked(entries, start, end, clearance=0.28):
-    delta = end - start
-    distance = delta.length
-    if distance <= 0.000001:
+# Distances in Blender units. Try normal road clearance first, then tighter
+# corridors. Wall-ray height is independent of the available lateral space.
+_ROAD_HALF_WIDTHS = (0.90, 0.45, 0.20)
+
+
+def _collision_segment_blocked(entries, start, end, half_width=0.20):
+    if not entries or not entries.walls or (end - start).length_squared < 1e-10:
         return False
-    direction = delta.normalized()
-    side = BlenderVector((-direction.y, direction.x, 0.0))
-    if side.length > 0.000001:
-        side.normalize()
-    else:
-        side = BlenderVector((0.0, 0.0, 0.0))
-    for z_offset in (clearance, clearance * 2.0, clearance * 3.2, clearance * 5.0, clearance * 7.0):
-        for side_offset in (0.0, clearance * 0.7, -clearance * 0.7, clearance * 1.4, -clearance * 1.4, clearance * 2.4, -clearance * 2.4):
-            origin = start + direction * 0.05 + side * side_offset + BlenderVector((0.0, 0.0, z_offset))
-            hit = _raycast_collision_bvhs(entries, origin, direction, max(0.0, distance - 0.1))
-            if hit and abs(hit[1].z) < 0.45:
-                return True
-    return False
+    if not half_width:
+        return entries.blocked((start, end))
+    side = _ai_green_side(_flat_direction_between(start, end)) * half_width
+    return entries.blocked((start + side, end + side, end - side, start - side))
 
 
 def _collision_corridor_floor_clear(floor_entries, obstacle_entries, start, end, spacing, width=0.9):
     delta = end - start
     distance = delta.length
-    if distance <= 0.000001:
+    if distance <= 0.00001:
         return True
-    direction = delta.normalized()
-    side = BlenderVector((-direction.y, direction.x, 0.0))
-    if side.length > 0.000001:
-        side.normalize()
-    steps = max(2, int(math.ceil(distance / max(0.65, spacing * 0.22))))
-    side_offsets = (0.0, width, -width)
-    previous_floors = {offset: None for offset in side_offsets}
-    for step in range(steps + 1):
-        factor = step / steps
-        base = start.lerp(end, factor)
-        for side_offset in side_offsets:
-            sample = base + side * side_offset
-            floor = _project_point_to_collision_floor_near(floor_entries, sample, height=5.0)
-            if floor is None:
-                return False
-            if abs(floor.z - sample.z) > 3.0:
-                return False
-            previous_floor = previous_floors[side_offset]
-            if previous_floor is not None:
-                allowed_step = max(0.85, (distance / steps) * 0.55)
-                if abs(floor.z - previous_floor.z) > allowed_step:
-                    return False
-            previous_floors[side_offset] = floor
-
-    if obstacle_entries:
-        for side_offset in side_offsets:
-            sample_start = start + side * side_offset
-            sample_end = end + side * side_offset
-            if _collision_segment_blocked(obstacle_entries, sample_start, sample_end, clearance=0.24):
-                return False
-    return True
-
-
-def _collision_path_segment_clear(floor_entries, obstacle_entries, start, end, spacing):
-    if _collision_segment_blocked(obstacle_entries, start, end):
-        return False
-    if floor_entries and not _collision_corridor_floor_clear(floor_entries, obstacle_entries, start, end, spacing):
-        return False
-    distance = (end - start).length
-    if distance <= 0.000001:
-        return True
-    steps = max(2, int(math.ceil(distance / max(0.75, spacing * 0.25))))
-    samples = []
-    for step in range(0, steps + 1):
-        factor = step / steps
-        sample = start.lerp(end, factor)
-        floor = _project_point_to_collision_floor_near(floor_entries, sample, height=5.0)
-        if floor is None:
-            return False
-        if abs(floor.z - sample.z) > 3.0:
-            return False
-        samples.append((factor, floor))
-
-    start_floor = samples[0][1]
-    end_floor = samples[-1][1]
-    total_z = end_floor.z - start_floor.z
-    step_length = distance / steps
-    allowed_step = max(0.85, step_length * 0.55)
-    allowed_profile_error = max(0.9, step_length * 0.35)
-
-    previous_floor = start_floor
-    for factor, floor in samples[1:]:
-        step_delta = floor.z - previous_floor.z
-        if abs(step_delta) > allowed_step:
-            return False
-        if abs(total_z) > 0.35:
-            expected_z = start_floor.z + total_z * factor
-            if abs(floor.z - expected_z) > allowed_profile_error:
-                return False
-        previous_floor = floor
-    return True
-
-
-def _collision_path_segment_connectable(floor_entries, obstacle_entries, start, end, spacing):
-    if _collision_segment_blocked(obstacle_entries, start, end):
+    if _collision_segment_blocked(obstacle_entries, start, end, half_width=width):
         return False
     if not floor_entries:
         return True
+    side = BlenderVector((-delta.y, delta.x, 0.0)).normalized()
+    # Shorter steps are important when a chord could cut across a narrow bend.
+    step_length = max(0.25, min(spacing * 0.22, width * 2.0))
+    steps = max(2, int(math.ceil(distance / step_length)))
+    allowed_step = max(0.45, distance / steps * 0.65)
+    for offset in (0.0, width, -width):
+        previous = None
+        for step in range(steps + 1):
+            sample = start.lerp(end, step / steps) + side * offset
+            hit = _project_point_to_collision_floor_near_hit(floor_entries, sample, height=3.0)
+            if hit is None or abs(hit[0].z - sample.z) > 0.95:
+                return False
+            floor, normal = hit
+            if previous is not None and abs(floor.z - previous.z) > allowed_step:
+                # Across a change of grade on a ramp the slope of the chord
+                # lies between the two floor slopes. A ledge fails this test.
+                step = floor - previous
+                slopes = (step.dot(previous_normal), step.dot(normal))
+                if min(previous_normal.z, normal.z) < 0.6 or min(slopes) > 0.10 or max(slopes) < -0.10:
+                    return False
+            previous = floor
+            previous_normal = normal
+    return True
 
-    distance = (end - start).length
-    if distance <= 0.000001:
-        return True
-    steps = max(2, int(math.ceil(distance / max(0.9, spacing * 0.35))))
-    valid = 0
-    previous_floor = None
-    for step in range(steps + 1):
-        sample = start.lerp(end, step / steps)
-        floor = _project_point_to_collision_floor_near(floor_entries, sample, height=max(6.0, spacing * 1.1))
+
+def _collision_corridor_width(floor_entries, obstacle_entries, start, end, spacing, widths=_ROAD_HALF_WIDTHS):
+    for width in widths:
+        if _collision_corridor_floor_clear(floor_entries, obstacle_entries, start, end, spacing, width):
+            return width
+    return 0.0
+
+
+def _collision_path_segment_clear(floor_entries, obstacle_entries, start, end, spacing):
+    return bool(_collision_corridor_width(floor_entries, obstacle_entries, start, end, spacing))
+
+
+def _automation_side_floor_distance(floor_entries, obstacle_entries, center, side, default_half_width, spacing, limit=None):
+    # Start at the actual center. An assumed minimum derived from the default
+    # lane width can put even the first endpoint over a cliff or behind a wall.
+    if limit is None:
+        limit = max(default_half_width, spacing * 0.9)
+    step = min(0.35, max(0.10, default_half_width * 0.25))
+
+    def supported(distance, previous):
+        sample = center + side * distance
+        hit = _project_point_to_collision_floor_near_hit(floor_entries, sample, height=2.5)
+        if not hit or hit[1].z < 0.6 or abs(hit[0].z - previous.z) > 0.06 + step * 0.75:
+            return None
+        if _collision_segment_blocked(obstacle_entries, previous, hit[0], half_width=0.0):
+            return None
+        return hit[0]
+
+    low = 0.0
+    previous = center
+    while low < limit:
+        high = min(low + step, limit)
+        floor = supported(high, previous)
         if floor is None:
-            continue
-        if abs(floor.z - sample.z) > max(5.5, spacing * 0.8):
-            continue
-        if previous_floor is not None and abs(floor.z - previous_floor.z) > max(4.5, spacing * 0.8):
-            continue
-        previous_floor = floor
-        valid += 1
-
-    return valid >= max(2, int((steps + 1) * 0.45))
-
-
-def _automation_side_floor_distance(floor_entries, obstacle_entries, center, side, default_half_width, spacing):
-    step = max(0.25, min(0.75, default_half_width * 0.35))
-    max_distance = max(default_half_width, spacing * 0.9)
-    last_good = max(0.1, default_half_width * 0.35)
-    base_hit = _project_point_to_collision_floor_near_hit(floor_entries, center, height=3.0)
-    base_z = center.z if base_hit is None else base_hit[0].z
-
-    distance = step
-    while distance <= max_distance + 0.0001:
-        candidate = center + side * distance
-        hit = _project_point_to_collision_floor_near_hit(floor_entries, candidate, height=3.0)
-        if hit is None:
-            break
-        floor_point, normal = hit
-        if normal.z < 0.72:
-            break
-        if abs(floor_point.z - base_z) > 1.2:
-            break
-        if _collision_segment_blocked(obstacle_entries, center, floor_point, clearance=0.22):
-            break
-        last_good = distance
-        distance += step
-
-    return max(0.1, last_good)
+            for _ in range(5):
+                mid = (low + high) * 0.5
+                if supported(mid, previous) is not None:
+                    low = mid
+                else:
+                    high = mid
+            # Leave a small margin on the supported side of the boundary.
+            return low - min(0.06, low * 0.12)
+        low = high
+        previous = floor
+    return low
 
 
-def _automation_node_edges(floor_entries, obstacle_entries, center, side, default_half_width, spacing):
+def _automation_node_edges(floor_entries, obstacle_entries, center, side, default_half_width, spacing, centered=False):
     left_distance = _automation_side_floor_distance(
         floor_entries,
         obstacle_entries,
@@ -3876,6 +3858,14 @@ def _automation_node_edges(floor_entries, obstacle_entries, center, side, defaul
         default_half_width,
         spacing,
     )
+    # Do not let an opening on just one side pull the midpoint out of a
+    # narrow lane (in particular where a side road joins a turn).
+    shorter = min(left_distance, right_distance)
+    limit = min(shorter + 1.5, max(min(default_half_width, 1.0), shorter * 1.6))
+    if centered:
+        limit = min(shorter, default_half_width)
+    left_distance = min(left_distance, limit)
+    right_distance = min(right_distance, limit)
     left = center + side * left_distance
     right = center - side * right_distance
     left_floor = _project_point_to_collision_floor_near(floor_entries, left, height=3.0)
@@ -3884,6 +3874,11 @@ def _automation_node_edges(floor_entries, obstacle_entries, center, side, defaul
         left = left_floor
     if right_floor is not None:
         right = right_floor
+    if centered:
+        # Preserve the measured cross slope but keep the collision-tested
+        # center on the road even where one edge runs up a bank.
+        half = (left - right) * 0.5
+        return center + half, center - half
     return left, right
 
 
@@ -3896,7 +3891,9 @@ def _midpoint_around_collision(floor_entries, obstacle_entries, start, end, spac
     else:
         horizontal.normalize()
         side = BlenderVector((-horizontal.y, horizontal.x, 0.0))
-        offsets = [0.0, spacing * 0.5, -spacing * 0.5, spacing, -spacing, spacing * 1.5, -spacing * 1.5]
+        offsets = [0.0]
+        for distance in (0.25, 0.5, 1.0, 2.0, spacing * 0.25, spacing * 0.5, spacing, spacing * 1.5):
+            offsets.extend((distance, -distance))
         candidates = [midpoint + side * offset for offset in offsets]
 
     best = None
@@ -3934,10 +3931,18 @@ def _refine_collision_path(floor_entries, obstacle_entries, points, spacing, clo
         while stack:
             a, b, depth = stack.pop()
             length = (b - a).length
-            blocked = not _collision_path_segment_clear(floor_entries, obstacle_entries, a, b, spacing)
-            too_long = length > spacing
-            if (too_long or blocked) and depth < 4:
-                midpoint = None
+            width = _collision_corridor_width(floor_entries, obstacle_entries, a, b, spacing)
+            blocked = not width
+            too_long = length > (min(spacing, max(2.0, width * 10)) if 0 < width < 0.9 else spacing)
+            midpoint = None
+            if not blocked and length > 3.0 and abs(a.z - b.z) > 0.4:
+                # Break at the crest or foot of a ramp instead of cutting
+                # through it with a single straight link.
+                mid = (a + b) * 0.5
+                floor = _project_point_to_collision_floor_near(floor_entries, mid, height=3.0)
+                if floor is not None and abs(floor.z - mid.z) > 0.4:
+                    midpoint = floor
+            if (too_long or blocked or midpoint is not None) and depth < 4:
                 if blocked:
                     midpoint = _midpoint_around_collision(floor_entries, obstacle_entries, a, b, spacing)
                 if midpoint is None and too_long:
@@ -3954,7 +3959,7 @@ def _refine_collision_path(floor_entries, obstacle_entries, points, spacing, clo
     return _dedupe_path_points(refined, threshold=0.05, closed=closed)
 
 
-def _simplify_detour_chain(points, spacing):
+def _simplify_detour_chain(points, spacing, floor_entries, obstacle_entries):
     if len(points) <= 2:
         return points
 
@@ -3964,14 +3969,15 @@ def _simplify_detour_chain(points, spacing):
         next_point = points[index + 1]
         before = _flat_direction_between(previous, point)
         after = _flat_direction_between(point, next_point, fallback=before)
-        if before.dot(after) > 0.96 and (point - previous).length < spacing * 1.25:
+        if (before.dot(after) > 0.96 and (point - previous).length < spacing * 1.25
+                and _collision_path_segment_clear(floor_entries, obstacle_entries, previous, next_point, spacing)):
             continue
         simplified.append(point)
     simplified.append(points[-1])
     return simplified
 
 
-def _grid_detour_points_around_segment(floor_entries, obstacle_entries, start, end, spacing, support_points=None):
+def _grid_detour_points_around_segment(floor_entries, obstacle_entries, start, end, spacing, support_points=None, fine=False):
     delta = end - start
     flat_delta = BlenderVector((delta.x, delta.y, 0.0))
     distance = flat_delta.length
@@ -3980,8 +3986,12 @@ def _grid_detour_points_around_segment(floor_entries, obstacle_entries, start, e
 
     forward = flat_delta.normalized()
     side = BlenderVector((-forward.y, forward.x, 0.0))
-    wide_search = bool(support_points)
-    if wide_search:
+    wide_search = bool(support_points) or fine
+    if fine:
+        grid_step = max(0.35, min(1.0, distance / 12))
+        side_extent = min(7.5, max(2.0, distance * 0.6))
+        forward_before = forward_after = grid_step * 2
+    elif wide_search:
         grid_step = max(3.8, min(spacing * 0.52, distance * 0.18))
         side_extent = max(spacing * 2.8, min(spacing * 7.5, distance * 1.05))
         forward_before = min(spacing * 1.35, distance * 0.5)
@@ -4024,12 +4034,12 @@ def _grid_detour_points_around_segment(floor_entries, obstacle_entries, start, e
             hit = _project_point_to_collision_floor_near_hit(
                 floor_entries,
                 candidate,
-                height=max(10.0, spacing * 1.6),
+                height=5.0 if fine else max(10.0, spacing * 1.6),
             )
             if hit is None:
                 continue
             floor, normal = hit
-            if normal.z < 0.45:
+            if normal.z < (0.72 if fine else 0.45):
                 continue
             if abs(floor.z - candidate.z) > max(9.0, spacing * 1.25):
                 continue
@@ -4166,7 +4176,10 @@ def _grid_detour_points_around_segment(floor_entries, obstacle_entries, start, e
     chain = [samples[index] for index in indices]
     if len(chain) <= 2:
         return []
-    chain = _simplify_detour_chain(chain, spacing)
+    length = sum((b - a).length for a, b in zip(chain, chain[1:]))
+    if not _local_detour(length, (end - start).length, spacing):
+        return []
+    chain = _simplify_detour_chain(chain, spacing, floor_entries, obstacle_entries)
     return chain[1:-1]
 
 
@@ -4650,7 +4663,23 @@ def _selected_mesh_ai_path_data(context, spacing):
         index for index in reachable_indices
         if distances[index] <= max_distance + 0.000001
     ]
-    sample_spacing = max(0.45, spacing * 0.55)
+    # Probe only the selected strip when fitting endpoint widths. The mesh
+    # can also contain an adjacent sidewalk or another lane.
+    verts = []
+    polygons = []
+    for index in route_indices:
+        face_points = face_vertices[index]
+        polygon = list(range(len(verts), len(verts) + len(face_points)))
+        if (face_points[1] - face_points[0]).cross(face_points[2] - face_points[0]).z < 0:
+            polygon.reverse()
+        polygons.append(polygon)
+        verts.extend(face_points)
+    floor = route_collision.RouteCollision(verts, polygons)
+
+    # Keep samples local on thin strips. A wide distance bucket can average
+    # opposite sides of a hairpin into a point outside the selected road.
+    typical_edge = sorted(edge_lengths)[len(edge_lengths) // 3]
+    sample_spacing = max(0.45, min(spacing * 0.55, typical_edge * 2.0))
     sample_count = max(2, int(math.ceil(max_distance / sample_spacing)) + 1)
     path = [centers[start_index]]
     for sample_index in range(1, sample_count):
@@ -4670,6 +4699,11 @@ def _selected_mesh_ai_path_data(context, spacing):
             total_weight += weight
         if total_weight > 0.0:
             point /= total_weight
+        surface = _project_point_to_collision_floor_near(floor, point, height=2.5)
+        if surface is None:
+            point = min((centers[index] for index in bucket), key=lambda p: (p - point).length_squared)
+        else:
+            point = surface
         if not path or (point - path[-1]).length >= 0.12:
             path.append(point)
 
@@ -4683,24 +4717,30 @@ def _selected_mesh_ai_path_data(context, spacing):
         for point in face_vertices[index]
     ]
     return {
-        "object": obj,
+        "floor": floor,
         "path": _dedupe_path_points(path, threshold=0.12, closed=False),
         "route_samples": route_samples,
         "ignored": len(selected_faces) - len(route_indices),
     }, None
 
 
-def _selected_mesh_node_edges(center, tangent, route_samples, route_distance, default_half_width, spacing):
+def _ai_green_side(tangent):
+    # FAN stores green first. In Blender coordinates this is clockwise
+    # from the direction of the forward link, despite the left_pos name.
+    return BlenderVector((tangent.y, -tangent.x, 0.0))
+
+
+def _selected_mesh_node_edges(center, tangent, route_samples, route_distance, default_half_width, spacing,
+                              floor_entries, obstacle_entries):
     horizontal = BlenderVector((tangent.x, tangent.y, 0.0))
     if horizontal.length <= 0.000001:
         horizontal = BlenderVector((1.0, 0.0, 0.0))
     horizontal.normalize()
-    side = BlenderVector((-horizontal.y, horizontal.x, 0.0))
+    side = _ai_green_side(horizontal)
     longitudinal_window = max(0.75, spacing * 0.55)
     distance_window = max(0.75, spacing * 0.65)
     positive = []
     negative = []
-    fallback = []
     for sample_distance, point in route_samples:
         route_delta = abs(sample_distance - route_distance)
         if route_delta > distance_window:
@@ -4710,7 +4750,6 @@ def _selected_mesh_node_edges(center, tangent, route_samples, route_distance, de
         if abs(flat.dot(horizontal)) > longitudinal_window:
             continue
         side_distance = flat.dot(side)
-        fallback.append((route_delta, abs(flat.dot(horizontal)), side_distance))
         if side_distance >= 0.0:
             positive.append(side_distance)
         else:
@@ -4736,7 +4775,15 @@ def _selected_mesh_node_edges(center, tangent, route_samples, route_distance, de
     max_side_distance = max(default_half_width * 1.4, min(spacing * 0.42, default_half_width * 3.0))
     left_distance = max(0.15, min(left_distance, max_side_distance))
     right_distance = max(0.15, min(right_distance, max_side_distance))
-    return center + side * left_distance, center - side * right_distance
+    endpoints = []
+    for direction, limit in ((side, left_distance), (-side, right_distance)):
+        distance = _automation_side_floor_distance(
+            floor_entries, obstacle_entries, center, direction, default_half_width, spacing, limit=limit,
+        )
+        point = center + direction * distance
+        floor = _project_point_to_collision_floor_near(floor_entries, point, height=2.5)
+        endpoints.append(floor if floor is not None else point)
+    return tuple(endpoints)
 
 
 def _selected_ai_segment_fits(floor_entries, obstacle_entries, left, right):
@@ -4746,9 +4793,9 @@ def _selected_ai_segment_fits(floor_entries, obstacle_entries, left, right):
         return True
     center = (left + right) * 0.5
     if obstacle_entries:
-        if _collision_segment_blocked(obstacle_entries, center, left, clearance=0.18):
+        if _collision_segment_blocked(obstacle_entries, center, left):
             return False
-        if _collision_segment_blocked(obstacle_entries, center, right, clearance=0.18):
+        if _collision_segment_blocked(obstacle_entries, center, right):
             return False
     if floor_entries:
         left_floor = _project_point_to_collision_floor_near(floor_entries, left, height=2.5)
@@ -4789,7 +4836,7 @@ def _post_optimize_selected_ai_nodes(
             current_center = (current_left + current_right) * 0.5
             current_side = _flat_normalized(current_left - current_center)
             tangent = _automation_path_tangent(optimized_centers, i, False)
-            target_side = BlenderVector((-tangent.y, tangent.x, 0.0))
+            target_side = _ai_green_side(tangent)
             if target_side.dot(current_side) < 0.0:
                 target_side = -target_side
 
@@ -4817,6 +4864,8 @@ def _post_optimize_selected_ai_nodes(
                     route_distance,
                     default_half_width,
                     spacing,
+                    floor_entries,
+                    obstacle_entries,
                 )
                 if not _selected_ai_segment_fits(floor_entries, obstacle_entries, left, right):
                     continue
@@ -4890,16 +4939,11 @@ class GenerateAINodesToSelected(bpy.types.Operator):
         if context.mode != "OBJECT":
             bpy.ops.object.mode_set(mode="OBJECT")
 
-        selected_route_obj = data.get("object")
         collision_meshes = _collision_mesh_objects(scene)
-        floor_meshes = list(collision_meshes)
-        if selected_route_obj is not None and selected_route_obj.type == "MESH" and selected_route_obj not in floor_meshes:
-            floor_meshes.append(selected_route_obj)
-        floor_bvhs = _collision_bvh_entries(context, floor_meshes) if floor_meshes else []
-        obstacle_meshes = _automation_obstacle_mesh_objects(scene, collision_meshes) if collision_meshes else []
-        obstacle_bvhs = _collision_bvh_entries(context, obstacle_meshes) if obstacle_meshes else []
+        floor_bvhs = data["floor"]
+        obstacle_bvhs = _collision_bvh_entries(context, collision_meshes)
 
-        centers = _smooth_collision_path([], [], centers, spacing, closed=False)
+        centers = _smooth_collision_path(floor_bvhs, obstacle_bvhs, centers, spacing, closed=False)
         collection = ensure_collection()
         existing_nodes = _ai_primary_nodes(scene)
         append_tail, skip_first_center = _find_ai_append_tail(scene, centers[0], spacing)
@@ -4911,6 +4955,9 @@ class GenerateAINodesToSelected(bpy.types.Operator):
         created = []
         next_ai_index = _ai_next_index(scene)
         next_display_number = _ai_next_primary_display_number(scene)
+        if next_ai_index + len(create_centers) > 4096:
+            self.report({'WARNING'}, "This route exceeds 4096 AI nodes. Select a shorter section.")
+            return {'CANCELLED'}
         segment_lengths = []
         if append_tail:
             segment_lengths.append((_ai_node_center_world(append_tail) - create_centers[0]).length)
@@ -4939,6 +4986,8 @@ class GenerateAINodesToSelected(bpy.types.Operator):
                 route_distance,
                 half_width,
                 spacing,
+                floor_bvhs,
+                obstacle_bvhs,
             )
 
             node = AiNode()
@@ -4976,7 +5025,6 @@ class GenerateAINodesToSelected(bpy.types.Operator):
                 collection=collection,
                 name=f"AI_{next_display_number + i:03d}",
             )
-            created_obj.ai_lane_width = float((right - left).length)
             created.append(created_obj)
 
         if append_tail and created:
@@ -4984,6 +5032,7 @@ class GenerateAINodesToSelected(bpy.types.Operator):
             tail_connections[2] = _ai_node_index(created[0])
             _set_ai_connections(append_tail, tail_connections)
 
+        _update_view_layer(context)
         optimized_nodes = _post_optimize_selected_ai_nodes(
             created,
             create_centers,
@@ -5331,18 +5380,9 @@ def _ratio_candidate_points(base_ratio):
 def _ratio_line_segment_clear(floor_entries, obstacle_entries, start, end, spacing):
     if not floor_entries and not obstacle_entries:
         return True
-    if obstacle_entries and _collision_segment_blocked(obstacle_entries, start, end, clearance=0.24):
-        return False
-    if floor_entries and not _collision_corridor_floor_clear(
-        floor_entries,
-        obstacle_entries,
-        start,
-        end,
-        spacing,
-        width=0.45,
-    ):
-        return False
-    return True
+    return bool(_collision_corridor_width(
+        floor_entries, obstacle_entries, start, end, spacing, widths=_ROAD_HALF_WIDTHS[1:],
+    ))
 
 
 def _repair_ai_line_ratio_segments(
@@ -5417,6 +5457,7 @@ def _optimize_ai_line_ratios(
     obstacle_entries=None,
     spacing=AI_NODE_AUTOMATION_SPACING,
     closed=False,
+    preserve_clearance=False,
 ):
     if len(nodes) < 3:
         return 0
@@ -5425,6 +5466,21 @@ def _optimize_ai_line_ratios(
     obstacle_entries = obstacle_entries or []
     ratios = [_ai_node_current_ratio(obj, attr_name) for obj in nodes]
     changed = 0
+
+    # On a newly planned route the centerline is a known safe baseline.
+    # A straighter racing line should not consume the car's wall clearance.
+    widths = {}
+    if preserve_clearance:
+        centers = [_ai_node_center_world(n) for n in nodes]
+        for i in range(len(nodes) if closed else len(nodes) - 1):
+            widths[i] = _collision_corridor_width(
+                floor_entries, obstacle_entries, centers[i], centers[(i + 1) % len(nodes)], spacing,
+            )
+
+    def clear(i, a, b):
+        if widths.get(i):
+            return _collision_corridor_floor_clear(floor_entries, obstacle_entries, a, b, spacing, widths[i])
+        return _ratio_line_segment_clear(floor_entries, obstacle_entries, a, b, spacing)
 
     for _iteration in range(3):
         any_iteration_change = False
@@ -5442,9 +5498,9 @@ def _optimize_ai_line_ratios(
 
             for ratio in _ratio_candidate_points(old_ratio):
                 point = _ai_node_ratio_point(obj, ratio)
-                if not _ratio_line_segment_clear(floor_entries, obstacle_entries, prev_point, point, spacing):
+                if not clear(prev_i, prev_point, point):
                     continue
-                if not _ratio_line_segment_clear(floor_entries, obstacle_entries, point, next_point, spacing):
+                if not clear(i, point, next_point):
                     continue
 
                 prev_vec = point - prev_point
@@ -5686,13 +5742,11 @@ class AutomateAIOvertakeLine(bpy.types.Operator):
 
         collision_meshes = _collision_mesh_objects(scene)
         floor_bvhs = _collision_bvh_entries(context, collision_meshes) if collision_meshes else []
-        obstacle_meshes = _automation_obstacle_mesh_objects(scene, collision_meshes) if collision_meshes else []
-        obstacle_bvhs = _collision_bvh_entries(context, obstacle_meshes) if obstacle_meshes else []
         straightened = _optimize_ai_line_ratios(
             nodes,
             attr_name="ai_overtake_ratio",
             floor_entries=floor_bvhs,
-            obstacle_entries=obstacle_bvhs,
+            obstacle_entries=floor_bvhs,
             spacing=AI_NODE_AUTOMATION_SPACING,
             closed=closed,
         )
@@ -5772,9 +5826,9 @@ def _automation_segment_fits(floor_entries, obstacle_entries, left, right):
     center = (left + right) * 0.5
     if (right - left).length <= 0.25:
         return False
-    if _collision_segment_blocked(obstacle_entries, center, left, clearance=0.18):
+    if _collision_segment_blocked(obstacle_entries, center, left):
         return False
-    if _collision_segment_blocked(obstacle_entries, center, right, clearance=0.18):
+    if _collision_segment_blocked(obstacle_entries, center, right):
         return False
     left_floor = _project_point_to_collision_floor_near(floor_entries, left, height=2.5)
     right_floor = _project_point_to_collision_floor_near(floor_entries, right, height=2.5)
@@ -5808,7 +5862,7 @@ def _post_optimize_automated_ai_nodes(
             current_center = (current_left + current_right) * 0.5
             current_side = _flat_normalized(current_left - current_center)
             tangent = _automation_path_tangent(optimized_centers, i, closed)
-            target_side = BlenderVector((-tangent.y, tangent.x, 0.0))
+            target_side = _ai_green_side(tangent)
             if target_side.dot(current_side) < 0.0:
                 target_side = -target_side
 
@@ -5924,61 +5978,216 @@ def _update_created_ai_track_distances(scene, created, append_tail=None, closed=
         segment_lengths.append((_ai_node_center_world(append_tail) - _ai_node_center_world(created[-1])).length)
 
     total_dist = sum(to_revolt_scale(length) for length in segment_lengths)
-    running = 0.0
+    running = to_revolt_scale(segment_lengths[0]) if append_tail else 0.0
     for i, obj in enumerate(created):
         obj.ai_track_dist = max(0.0, total_dist - running)
         obj["ai_track_dist"] = float(obj.ai_track_dist)
-        if i < len(segment_lengths):
-            running += to_revolt_scale(segment_lengths[i])
+        segment = i + int(bool(append_tail))
+        if segment < len(segment_lengths):
+            running += to_revolt_scale(segment_lengths[segment])
 
     scene.ai_nodes_total_dist = float(total_dist)
     return total_dist
 
 
-def _set_ai_primary_link(source, target, enabled):
+def _set_ai_primary_link(source, target):
     source_connections = _ai_connections(source)
     target_connections = _ai_connections(target)
-    source_index = _ai_node_index(source)
-    target_index = _ai_node_index(target)
-
-    if enabled:
-        source_connections[2] = target_index
-        target_connections[0] = source_index
-    else:
-        if source_connections[2] == target_index:
-            source_connections[2] = -1
-        if target_connections[0] == source_index:
-            target_connections[0] = -1
-
+    source_connections[2] = _ai_node_index(target)
+    target_connections[0] = _ai_node_index(source)
     _set_ai_connections(source, source_connections)
     _set_ai_connections(target, target_connections)
 
 
-def _repair_automated_ai_primary_links(floor_entries, obstacle_entries, start_node, created, spacing, closed):
-    if not created:
-        return 0, 0
+def _fit_ai_gate_links(floors, obstacles, path, spacing):
+    """Fit a continuous lane between gates, keeping the tested centers fixed."""
+    edges = [_ai_node_left_right_world(obj) for obj in path]
+    centers = [(a + b) * 0.5 for a, b in edges]
+    spans = [(a - b) * 0.5 for a, b in edges]
+    scales = [1.0] * len(path)
 
-    repaired = 0
-    rejected = 0
-    pairs = [(start_node, created[0])]
-    pairs.extend((created[i], created[i + 1]) for i in range(len(created) - 1))
+    def fits(i, first, second):
+        a, b = centers[i], centers[i + 1]
+        u, v = spans[i] * first, spans[i + 1] * second
+        delta = b - a
+        # The inside boundary must not double back across the preceding gate.
+        if abs((v - u).dot(delta)) >= delta.length_squared:
+            return False
+        if obstacles.blocked((a + u, b + v, b - v, a - u), heights[i]):
+            return False
+        # A corner can also overhang an unguarded drop.
+        steps = max(2, math.ceil(delta.length / 1.5))
+        for sign in (-1, 1):
+            start, end = a + u * sign, b + v * sign
+            for j in range(1, steps):
+                sample = start.lerp(end, j / steps)
+                floor = _project_point_to_collision_floor_near(floors, sample, height=3.0)
+                if floor is None or abs(floor.z - sample.z) > 0.95:
+                    return False
+        return True
+
+    # Leave additional headroom along the lane edges, unless the road
+    # itself goes under a low doorway.
+    heights = [route_collision.DRIVING_HEIGHT if obstacles.blocked((a, b), route_collision.EDGE_HEIGHT)
+               else route_collision.EDGE_HEIGHT
+               for a, b in zip(centers, centers[1:])]
+
+    def fit_pair(i):
+        if fits(i, scales[i], scales[i + 1]):
+            return
+        if not _collision_path_segment_clear(floors, obstacles, centers[i], centers[i + 1], spacing):
+            return
+        # Respect the pre-existing starting gate, including at the lap seam.
+        def reduced(factor):
+            return tuple(scales[j] if path[j] == path[0] else
+                         min(scales[j], max(0.20 / max(spans[j].length, 0.001), factor))
+                         for j in (i, i + 1))
+
+        if not fits(i, *reduced(0.0)):
+            heights[i] = route_collision.DRIVING_HEIGHT
+            if not fits(i, *reduced(0.0)):
+                return
+        low, high = 0.0, 1.0
+        for _ in range(8):
+            mid = (low + high) * 0.5
+            if fits(i, *reduced(mid)):
+                low = mid
+            else:
+                high = mid
+        scales[i], scales[i + 1] = reduced(low)
+
+    # Narrowing a shared gate changes the side links on both sides.
+    for i in range(len(path) - 1):
+        fit_pair(i)
+    for i in reversed(range(len(path) - 1)):
+        fit_pair(i)
+
+    for i, scale in enumerate(scales):
+        if scale < 1.0:
+            span = spans[i] * scale
+            _set_ai_node_world_edges(path[i], centers[i] + span, centers[i] - span)
+    return [fits(i, scales[i], scales[i + 1]) for i in range(len(path) - 1)]
+
+
+def _align_ai_start_lane(floors, obstacles, path, spacing):
+    """Keep the start straight in its own lane, including the approach from the last hill."""
+    points = [_ai_node_center_world(obj) for obj in path]
+    start = points[0]
+    side = _flat_normalized(_ai_node_left_right_world(path[0])[0] - start)
+    forward = _ai_green_side(side)
+    if (points[1] - start).dot(forward) < 0:
+        forward = -forward
+    # A default seed can face across the road. Only align a straight that
+    # is already travelling roughly perpendicular to the starting gate.
+    if _flat_direction_between(start, points[1]).dot(forward) < 0.95:
+        return
+
+    moved = []
+    for step in (1, -1):
+        for k in range(1, len(points) // 2):
+            i = k if step == 1 else len(points) - 1 - k
+            prev, point, nxt = points[i - step], points[i], points[i + step]
+            offset = (point - start).dot(side)
+            if abs(offset) >= spacing * 0.5 or _flat_direction_between(prev, point).dot(forward) * step < 0.7:
+                break
+            # Fade the correction out towards the first bend.
+            weight = min(1.0, 2.0 - 4.0 * abs(offset) / spacing)
+            target = _project_point_to_collision_floor_near(floors, point - side * (offset * weight), height=3.0)
+            if target is None or _collision_segment_blocked(obstacles, point, target, half_width=0.0):
+                break
+            if not all(_collision_corridor_floor_clear(floors, obstacles, p, target, spacing) for p in (prev, nxt)):
+                break
+            if (target - point).length > 0.01:
+                points[i] = target
+                moved.append(i)
+
+    for i in moved:
+        direction = _flat_direction_between(points[i - 1], points[i + 1])
+        edges = _automation_node_edges(
+            floors, obstacles, points[i], _ai_green_side(direction), spacing * 0.9, spacing, centered=True,
+        )
+        _set_ai_node_world_edges(path[i], *edges)
+
+
+def _link_automated_ai_nodes(floor_entries, obstacle_entries, start_node, created, centers, spacing, half_width, closed):
+    # Accept a fitted gate only when it can be reached from the previous
+    # accepted gate and can still reach the next original center.
+    previous = _ai_node_center_world(start_node)
+    for i, (obj, center) in enumerate(zip(created, centers)):
+        actual = _ai_node_center_world(obj)
+        following = centers[i + 1] if i + 1 < len(centers) else (_ai_node_center_world(start_node) if closed else None)
+        # A width refit on a short bend can move two consecutive gates past
+        # each other. Limit each shift against the original planned links.
+        prior = centers[i - 1] if i else _ai_node_center_world(start_node)
+        limit = min((p - center).length for p in (prior, following) if p is not None) * 0.25
+        # Width fitting can pull a center into a pole's clearance margin.
+        # Keep the width the planner found on both adjacent links.
+        if (actual - center).length > limit or any(
+            _collision_corridor_width(floor_entries, obstacle_entries, other, actual, spacing)
+            < _collision_corridor_width(floor_entries, obstacle_entries, other, center, spacing)
+            for other in (previous, following) if other is not None
+        ):
+            left, right = _ai_node_left_right_world(obj)
+            side = _flat_normalized(left - right)
+            refit = _automation_node_edges(
+                floor_entries, obstacle_entries, center, side, half_width, spacing, centered=True,
+            )
+            if (refit[0] - refit[1]).length >= 0.1:
+                _set_ai_node_world_edges(obj, *refit)
+        previous = _ai_node_center_world(obj)
+    path = [start_node] + created
     if closed:
-        pairs.append((created[-1], start_node))
+        path.append(start_node)
+        _align_ai_start_lane(floor_entries, obstacle_entries, path, spacing)
+    # A fresh seed has no travel direction when it is added. Only reorder
+    # its endpoints when both sides have identical settings. Preserve the
+    # user's position, width, and any connected or custom start node.
+    if (created and not start_node.get("ai_raw_record_hex")
+            and all(index < 0 for index in _ai_connections(start_node))
+            and start_node.ai_green_speed == start_node.ai_red_speed
+            and start_node.ai_left_wall_flags == start_node.ai_right_wall_flags
+            and start_node.ai_racing_ratio == start_node.ai_overtake_ratio == 0.5):
+        left, right = _ai_node_left_right_world(start_node)
+        direction = _ai_node_center_world(created[0]) - _ai_node_center_world(start_node)
+        if (left - right).dot(_ai_green_side(direction)) < 0:
+            _set_ai_node_world_edges(start_node, right, left)
+    safe_lanes = _fit_ai_gate_links(floor_entries, obstacle_entries, path, spacing)
+    rejected = 0
+    for source, target, clear in zip(path, path[1:], safe_lanes):
+        if clear and _collision_path_segment_clear(
+            floor_entries, obstacle_entries, _ai_node_center_world(source), _ai_node_center_world(target), spacing,
+        ):
+            _set_ai_primary_link(source, target)
+        else:
+            rejected += 1
+    return rejected
 
-    for source, target in pairs:
-        source_center = _ai_node_center_world(source)
-        target_center = _ai_node_center_world(target)
-        clear = _collision_path_segment_connectable(floor_entries, obstacle_entries, source_center, target_center, spacing)
-        source_connections = _ai_connections(source)
-        target_connections = _ai_connections(target)
-        source_index = _ai_node_index(source)
-        target_index = _ai_node_index(target)
-        linked = source_connections[2] == target_index and target_connections[0] == source_index
-        if clear and not linked:
-            _set_ai_primary_link(source, target, True)
-            repaired += 1
 
-    return repaired, rejected
+def _guard_ai_racing_line(nodes, floors, obstacles, spacing, closed):
+    """Keep the racing line moving forward inside the verified lane."""
+    centers = [_ai_node_center_world(n) for n in nodes]
+    line = [_ai_node_ratio_point(n, n.ai_racing_ratio) for n in nodes]
+    count = len(nodes)
+    segments = count if closed else count - 1
+    pending = list(range(segments))
+    while pending:
+        i = pending.pop()
+        j = (i + 1) % count
+        if _ai_connections(nodes[i])[2] != _ai_node_index(nodes[j]):
+            continue
+        forward = centers[j] - centers[i]
+        if ((line[j] - line[i]).dot(forward) > 0.1 * forward.length_squared and
+                _collision_corridor_width(floors, obstacles, line[i], line[j], spacing)
+                >= _collision_corridor_width(floors, obstacles, centers[i], centers[j], spacing)):
+            continue
+        # A moved ratio affects the adjacent link too. Each gate can return
+        # to its tested center at most once, even across a closed lap.
+        for index, neighbor in ((i, (i - 1) % count), (j, j)):
+            if (line[index] - centers[index]).length_squared > 1e-10:
+                _set_ai_racing_ratio(nodes[index], 0.5)
+                line[index] = centers[index]
+                if neighbor < segments:
+                    pending.append(neighbor)
 
 
 def _ai_automation_start_node(scene, active=None):
@@ -5998,6 +6207,114 @@ def _ai_automation_start_node(scene, active=None):
     return start_nodes[0]
 
 
+def _center_collision_path(floor_entries, obstacle_entries, points, spacing):
+    """Move a shortest path away from the inside walls of bends."""
+    if len(points) < 3:
+        return points
+    widths = [_collision_corridor_width(floor_entries, obstacle_entries, a, b, spacing)
+              for a, b in zip(points, points[1:])]
+    if not all(widths):
+        return points
+    result = list(points)
+    shifts = [BlenderVector((0.0, 0.0, 0.0))]
+    for i, point in enumerate(points[1:-1], 1):
+        tangent = _automation_path_tangent(points, i, False)
+        side = BlenderVector((-tangent.y, tangent.x, 0.0))
+        left, right = (
+            _automation_side_floor_distance(floor_entries, obstacle_entries, point, direction, 1.0, spacing)
+            for direction in (side, -side)
+        )
+        shifts.append(side * ((left - right) * 0.5))
+    shifts.append(BlenderVector((0.0, 0.0, 0.0)))
+    for i, point in enumerate(points[1:-1], 1):
+        # Filter sudden openings on one side, such as a joining lane.
+        shift = (shifts[i - 1] + shifts[i] * 2.0 + shifts[i + 1]) * 0.25
+        if shift.length < 0.1:
+            continue
+        for fraction in (1.0, 0.5, 0.25):
+            target = _project_point_to_collision_floor_near(floor_entries, point + shift * fraction, height=3.0)
+            if target is None:
+                continue
+            prev, nxt = result[i - 1], result[i + 1]
+            if (target - prev).dot(point - prev) <= 0 or (nxt - target).dot(nxt - point) <= 0:
+                continue
+            if (_collision_corridor_floor_clear(floor_entries, obstacle_entries, prev, target, spacing, widths[i - 1])
+                    and _collision_corridor_floor_clear(floor_entries, obstacle_entries, target, nxt, spacing, widths[i])):
+                result[i] = target
+                break
+    # Corner support points can converge after centering. Only merge them
+    # if the new link maintains clearance and the narrow-road spacing cap.
+    compact = [result[0]]
+    width = widths[0]
+    for i, point in enumerate(result[1:-1], 1):
+        prev, nxt = compact[-1], result[i + 1]
+        width = max(width, widths[i])
+        limit = min(spacing, width * 10) if width < _ROAD_HALF_WIDTHS[0] else spacing
+        # A tight cluster of supports can create a hook around a post.
+        # Only take the shortcut if the whole lane clears the obstacle.
+        bend = _flat_direction_between(prev, point).dot(_flat_direction_between(point, nxt))
+        threshold = limit * 0.25 if bend < 0.65 else min(1.5, limit * 0.25)
+        if (min((point - prev).length, (nxt - point).length) < threshold
+                and 0.15 < (nxt - prev).length <= limit
+                and _collision_corridor_floor_clear(floor_entries, obstacle_entries, prev, nxt, spacing, width)):
+            continue
+        compact.append(point)
+        width = widths[i]
+    compact.append(result[-1])
+    return compact if len(compact) >= min(4, len(result)) else result
+
+
+def _improve_tight_links(floors, obstacles, points, spacing):
+    """Try local lateral moves around posts before accepting narrow gates."""
+    result = list(points)
+    for i, point in enumerate(points[1:-1], 1):
+        a, b = result[i - 1], result[i + 1]
+        # A car turning around a post sweeps more space than a straight link.
+        bend = _flat_direction_between(a, point).dot(_flat_direction_between(point, b))
+        widths = (1.8, 1.35) + _ROAD_HALF_WIDTHS if bend < 0.7 else _ROAD_HALF_WIDTHS
+        left = _collision_corridor_width(floors, obstacles, a, point, spacing, widths)
+        right = _collision_corridor_width(floors, obstacles, point, b, spacing, widths)
+        if min(left, right) >= widths[0] or not (left and right):
+            continue
+        side = _ai_green_side(_flat_direction_between(a, b))
+        best = min(left, right)
+        for offset in (0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.5, -2.5):
+            moved = _project_point_to_collision_floor_near(floors, point + side * offset, height=2.5)
+            if moved is None or _collision_segment_blocked(obstacles, point, moved, half_width=0.0):
+                continue
+            if (moved - a).dot(point - a) <= 0 or (b - moved).dot(b - point) <= 0:
+                continue
+            incoming = _collision_corridor_width(floors, obstacles, a, moved, spacing, widths)
+            outgoing = _collision_corridor_width(floors, obstacles, moved, b, spacing, widths)
+            if incoming >= left and outgoing >= right and min(incoming, outgoing) > best:
+                result[i] = moved
+                best = min(incoming, outgoing)
+                if best == widths[0]:
+                    break
+
+    # Ease the exit from a detour without pulling a corner back into the
+    # obstacle. Weight by distance so closely spaced gates stay in order.
+    for _ in range(2):
+        for i in range(1, len(result) - 1):
+            a, point, b = result[i - 1:i + 2]
+            before, after = (point - a).length, (b - point).length
+            if not 0.01 <= min(before, after) < spacing / 3.0:
+                continue
+            delta = a.lerp(b, before / (before + after)) - point
+            if delta.length < 0.55:
+                continue
+            target = point + delta * min(0.65, 1.3 / delta.length)
+            moved = _project_point_to_collision_floor_near(floors, target, height=3.0)
+            if moved is None or _collision_segment_blocked(obstacles, point, moved, half_width=0.0):
+                continue
+            if any(_collision_segment_blocked(obstacles, p, moved, half_width=1.6)
+                   and not _collision_segment_blocked(obstacles, p, point, half_width=1.6) for p in (a, b)):
+                continue
+            if all(_collision_corridor_floor_clear(floors, obstacles, p, moved, spacing) for p in (a, b)):
+                result[i] = moved
+    return result
+
+
 def _ai_automation_centerline(floor_entries, obstacle_entries, zone_points, spacing):
     centers = _path_corner_support_points(
         floor_entries,
@@ -6012,54 +6329,35 @@ def _ai_automation_centerline(floor_entries, obstacle_entries, zone_points, spac
         centers = _remove_or_bridge_isolated_path_points(floor_entries, obstacle_entries, centers, spacing, closed=False)
         if _pass == 0:
             centers = _smooth_collision_path(floor_entries, obstacle_entries, centers, spacing, closed=False)
-    return centers
-
-
-def _ai_automation_connection_plan(floor_entries, obstacle_entries, start_center, centers, spacing, closed):
-    count = len(centers)
-    blocked_segments = []
-    blocked_edges = set()
-    segment_lengths = []
-
-    start_edge_blocked = not _collision_path_segment_connectable(
-        floor_entries,
-        obstacle_entries,
-        start_center,
-        centers[0],
-        spacing,
-    )
-    if start_edge_blocked:
-        blocked_segments.append(("start", 1))
-    segment_lengths.append((centers[0] - start_center).length)
-
-    for i in range(count - 1):
-        start = centers[i]
-        end = centers[i + 1]
-        if not _collision_path_segment_connectable(floor_entries, obstacle_entries, start, end, spacing):
-            blocked_segments.append((i + 1, i + 2))
-            blocked_edges.add(i)
-        segment_lengths.append((end - start).length)
-
-    return_edge_blocked = False
-    if closed:
-        return_edge_blocked = not _collision_path_segment_connectable(
-            floor_entries,
-            obstacle_entries,
-            centers[-1],
-            start_center,
-            spacing,
-        )
-        if return_edge_blocked:
-            blocked_segments.append((count, "start"))
-        segment_lengths.append((start_center - centers[-1]).length)
-
-    return {
-        "blocked_segments": blocked_segments,
-        "blocked_edges": blocked_edges,
-        "segment_lengths": segment_lengths,
-        "start_edge_blocked": start_edge_blocked,
-        "return_edge_blocked": return_edge_blocked,
-    }
+    # Coarse zone charts can miss the entrance to a narrow passage. Spend
+    # the extra samples only around unresolved gaps. Try spanning adjacent
+    # points as well when the original sample landed on a bank or obstacle.
+    i = 0
+    while i + 1 < len(centers):
+        if not _collision_path_segment_clear(floor_entries, obstacle_entries, centers[i], centers[i + 1], spacing):
+            spans = [(max(0, i - m), min(len(centers) - 1, i + 1 + m)) for m in (0, 1, 2)]
+            # A sequence of samples on top of a barrier may be internally
+            # connected but unreachable at both ends. Bypass it as one unit.
+            for j in range(i + 1, min(i + 10, len(centers) - 1)):
+                if not _collision_path_segment_clear(floor_entries, obstacle_entries, centers[j], centers[j + 1], spacing):
+                    spans.append((max(0, i - 1), j + 1))
+                    break
+            for lo, hi in spans:
+                start, end = centers[lo], centers[hi]
+                direct = (end - start).length
+                along = sum((centers[k + 1] - centers[k]).length for k in range(lo, hi))
+                if direct > spacing * 3 or along > direct * 1.8:
+                    continue
+                detour = _grid_detour_points_around_segment(
+                    floor_entries, obstacle_entries, start, end, spacing, fine=True,
+                )
+                if detour:
+                    centers[lo + 1:hi] = detour
+                    i = lo + len(detour)
+                    break
+        i += 1
+    centers = _center_collision_path(floor_entries, obstacle_entries, centers, spacing)
+    return _improve_tight_links(floor_entries, obstacle_entries, centers, spacing)
 
 
 class GenerateAINodesFromTrackZones(bpy.types.Operator):
@@ -6073,9 +6371,8 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
 
     def draw(self, context):
         layout = self.layout
-        layout.label(text="The Automation will take approximately")
-        layout.label(text="10 seconds / track zone.")
-        layout.label(text="Do you wish to proceed?")
+        layout.label(text="Generate AI nodes from the selected track zones?")
+        layout.label(text="Narrow paths and detours can take longer to check.")
 
     def execute(self, context):
         scene = context.scene
@@ -6089,14 +6386,8 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             if getattr(obj, "is_track_zone", False) or obj.get("is_track_zone")
         ]
         selected_zone_ids = {_track_zone_id(obj) for obj in selected_zones}
-        zones = sorted(
-            [
-                obj for obj in selected_zones
-            ],
-            key=lambda obj: (_track_zone_id(obj), obj.name),
-        )
+        zones = sorted(selected_zones, key=lambda obj: (_track_zone_id(obj), obj.name))
         collision_meshes = _collision_mesh_objects(scene)
-        obstacle_meshes = _automation_obstacle_mesh_objects(scene, collision_meshes)
 
         missing = []
         if len(zones) < 2:
@@ -6111,7 +6402,7 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
         if not collision_bvhs:
             self.report({'WARNING'}, "Could not build collision data from the imported .ncp meshes.")
             return {'CANCELLED'}
-        obstacle_bvhs = _collision_bvh_entries(context, obstacle_meshes) or collision_bvhs
+        obstacle_bvhs = collision_bvhs
 
         width = max(0.01, float(getattr(scene, "ai_nodes_lane_width", 2.0)))
         spacing = AI_NODE_AUTOMATION_SPACING
@@ -6125,7 +6416,7 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             return {'CANCELLED'}
 
         collection = ensure_collection()
-        closed = bool(all_zone_ids) and selected_zone_ids == all_zone_ids
+        closed = scene.ai_nodes_closed_loop and bool(all_zone_ids) and selected_zone_ids == all_zone_ids
         start_center = _ai_node_center_world(start_node)
         active_zone = active if active in selected_zones else None
         zone_points, missing_floor, ignored_zones, rotated_to_active = _ordered_selected_track_zone_points(
@@ -6135,53 +6426,39 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             active_zone=active_zone,
             anchor_point=start_center,
             spacing=spacing,
+            closed=closed,
         )
 
         if len(zone_points) < 2:
             self.report({'WARNING'}, "Automated AI Nodes could not find enough TRACK ZONES with nearby .ncp floor.")
             return {'CANCELLED'}
 
-        centers = _ai_automation_centerline(collision_bvhs, obstacle_bvhs, zone_points, spacing)
-        if len(centers) < 2:
+        # Include the connection to the start in refinement, including the
+        # final turn of a lap. Do not drop a nearby bend just because it is
+        # within the nominal node spacing.
+        anchors = _dedupe_path_points([start_center] + zone_points, threshold=0.15, closed=closed)
+        if closed:
+            anchors.append(start_center)
+        centers = _ai_automation_centerline(collision_bvhs, obstacle_bvhs, anchors, spacing)
+        create_centers = centers[1:-1] if closed else centers[1:]
+        count = len(create_centers)
+        if not count:
             self.report({'WARNING'}, "Automated AI Nodes could not create a usable collision path.")
             return {'CANCELLED'}
 
-        skip_first_center = (centers[0] - start_center).length < max(0.75, spacing * 0.35)
-        create_centers = centers[1:] if skip_first_center and len(centers) > 1 else centers
-        if len(create_centers) < 1:
-            self.report({'WARNING'}, "Automated AI Nodes found only an already existing route tail.")
-            return {'CANCELLED'}
-
-        count = len(create_centers)
-        connection_plan = _ai_automation_connection_plan(
-            collision_bvhs,
-            obstacle_bvhs,
-            start_center,
-            create_centers,
-            spacing,
-            closed,
-        )
-        blocked_segments = connection_plan["blocked_segments"]
-        blocked_edges = connection_plan["blocked_edges"]
-        segment_lengths = connection_plan["segment_lengths"]
-        start_edge_blocked = connection_plan["start_edge_blocked"]
-        return_edge_blocked = connection_plan["return_edge_blocked"]
-
-        total_dist = sum(to_revolt_scale(length) for length in segment_lengths)
-
         created = []
-        running = 0.0
         next_ai_index = _ai_next_index(scene)
         next_display_number = _ai_next_primary_display_number(scene)
+        if next_ai_index + count > 4096:
+            self.report({'WARNING'}, "This route exceeds 4096 AI nodes. Select a shorter section.")
+            return {'CANCELLED'}
         for i in range(count):
             prev_center = create_centers[i - 1] if i > 0 else start_center
             next_center = create_centers[i + 1] if i < count - 1 else (start_center if closed else create_centers[i])
-            tangent = next_center - prev_center
-            tangent.z = 0.0
-            if tangent.length <= 0.000001:
-                tangent = BlenderVector((1.0, 0.0, 0.0))
-            tangent.normalize()
-            side = BlenderVector((-tangent.y, tangent.x, 0.0))
+            incoming = _flat_direction_between(prev_center, create_centers[i])
+            outgoing = _flat_direction_between(create_centers[i], next_center, fallback=incoming)
+            tangent = _flat_normalized(incoming + outgoing, fallback=incoming)
+            side = _ai_green_side(tangent)
 
             left, right = _automation_node_edges(
                 collision_bvhs,
@@ -6210,28 +6487,9 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             node.red_speed = 30
             node.racing_speed = 30
             node.center_speed = 30
-            prev_edge = (i - 1) % count
-            next_edge = i
             current_index = next_ai_index + i
-            prev_index = next_ai_index + i - 1 if i > 0 else _ai_node_index(start_node)
-            next_index = next_ai_index + i + 1 if i < count - 1 else (_ai_node_index(start_node) if closed else -1)
-            if i == 0 and start_edge_blocked:
-                prev_index = -1
-            if i > 0 and prev_index >= 0 and prev_edge in blocked_edges:
-                prev_index = -1
-            if i < count - 1 and next_index >= 0 and next_edge in blocked_edges:
-                next_index = -1
-            if i == count - 1 and closed and return_edge_blocked:
-                next_index = -1
-            node.connections = [
-                prev_index,
-                -1,
-                next_index,
-                -1,
-            ]
-            node.track_dist = max(0.0, total_dist - running)
-            if i < len(segment_lengths):
-                running += to_revolt_scale(segment_lengths[i])
+            node.connections = [-1, -1, -1, -1]
+            node.track_dist = 0.0
 
             created_obj = create_ai_node_object(
                 node=node,
@@ -6239,17 +6497,9 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
                 collection=collection,
                 name=f"AI_{next_display_number + i:03d}",
             )
-            created_obj.ai_lane_width = float((right - left).length)
             created.append(created_obj)
 
-        if created:
-            start_connections = _ai_connections(start_node)
-            if not start_edge_blocked:
-                start_connections[2] = _ai_node_index(created[0])
-            if closed and not return_edge_blocked:
-                start_connections[0] = _ai_node_index(created[-1])
-            _set_ai_connections(start_node, start_connections)
-
+        _update_view_layer(context)
         optimized_nodes = _post_optimize_automated_ai_nodes(
             collision_bvhs,
             obstacle_bvhs,
@@ -6259,22 +6509,15 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             half_width,
             False,
         )
-        if optimized_nodes:
-            total_dist = _update_created_ai_track_distances(
-                scene,
-                created,
-                append_tail=start_node,
-                closed=False,
-                close_to_tail=closed,
-            )
-        repaired_links, rejected_links = _repair_automated_ai_primary_links(
-            collision_bvhs,
-            obstacle_bvhs,
-            start_node,
-            created,
-            spacing,
-            closed,
+        _update_view_layer(context)
+        rejected_links = _link_automated_ai_nodes(
+            collision_bvhs, obstacle_bvhs, start_node, created, create_centers, spacing, half_width, closed,
         )
+        total_dist = _update_created_ai_track_distances(
+            scene, created, append_tail=start_node, close_to_tail=closed,
+        )
+        start_node.ai_track_dist = total_dist
+        start_node["ai_track_dist"] = total_dist
 
         racing_ratio_nodes = _optimize_ai_line_ratios(
             [start_node] + created,
@@ -6282,8 +6525,10 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             floor_entries=collision_bvhs,
             obstacle_entries=obstacle_bvhs,
             spacing=spacing,
-            closed=closed and not return_edge_blocked,
+            closed=closed and not rejected_links,
+            preserve_clearance=True,
         )
+        _guard_ai_racing_line([start_node] + created, collision_bvhs, obstacle_bvhs, spacing, closed)
 
         scene.ai_nodes_start_node = _ai_node_index(start_node)
         scene.ai_nodes_total_dist = float(total_dist)
@@ -6295,7 +6540,10 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
         if created:
             context.view_layer.objects.active = created[0]
         rebuild_ai_route_visuals(scene)
-        message = f"Created {len(created)} AI nodes from {len(zone_points)} usable Track Zones and .ncp collision."
+        used = len(zones) - len(missing_floor) - ignored_zones
+        message = f"Created {len(created)} AI nodes from {used} track zones and NCP collision."
+        if collision_bvhs.instance_count:
+            message += f" Checked {collision_bvhs.instance_count} FIN collision instances."
         if rotated_to_active:
             message += " Started from the active Track Zone."
         message += f" Continued from {start_node.name}."
@@ -6303,159 +6551,159 @@ class GenerateAINodesFromTrackZones(bpy.types.Operator):
             message += f" Skipped {len(missing_floor)} zone(s) without nearby .ncp floor."
         if ignored_zones:
             message += f" Ignored {ignored_zones} selected alternative/gapped zone(s)."
-        if blocked_segments:
-            message += f" {len(blocked_segments)} direct segment(s) may hit walls."
         if optimized_nodes:
             message += f" Straightened and width-refit {optimized_nodes} node(s)."
-        if repaired_links:
-            message += f" Reconnected {repaired_links} validated gap(s)."
         if rejected_links:
             message += f" Left {rejected_links} unsafe gap(s) disconnected."
         if racing_ratio_nodes:
             message += f" Straightened racing ratios on {racing_ratio_nodes} node(s)."
-        self.report({'INFO'}, message)
+        self.report({'WARNING'} if rejected_links else {'INFO'}, message)
         return {'FINISHED'}
 
 
 class GeneratePosNodesFromTrackZones(bpy.types.Operator):
     bl_idname = "scene.generate_pos_nodes_from_track_zones"
     bl_label = "Automated Pos Nodes"
-    bl_description = "Create a first-pass position node path from Track Zones projected onto imported .ncp collision meshes"
+    bl_description = "Trace the connected AI racing line with optional NCP correction, or use selected track zones"
     bl_options = {'REGISTER', 'UNDO'}
 
-    def _create_nodes_from_centers(self, context, centers, closed=False):
-        scene = context.scene
+    replace_existing: BoolProperty(
+        name="Replace Existing POS Nodes and Branches",
+        description="Remove existing POS nodes after the new route has been built",
+        default=False, options={'SKIP_SAVE'},
+    )
 
-        collection = ensure_pos_collection()
-        existing_nodes = _pos_node_objects(scene)
-        selected_nodes = [obj for obj in context.selected_objects if _is_pos_node_object(obj)]
-        active = context.view_layer.objects.active
-        append_tail = active if active in selected_nodes else (
-            selected_nodes[-1] if selected_nodes else (existing_nodes[-1] if existing_nodes else None)
-        )
-        if not centers:
-            self.report({'WARNING'}, "Automated Pos Nodes found only an already existing route tail.")
-            return None, append_tail
+    def invoke(self, context, event):
+        if _pos_node_objects(context.scene):
+            return context.window_manager.invoke_props_dialog(self, width=400)
+        return self.execute(context)
 
-        next_index = _pos_next_index(scene)
-        created = []
-        for i, center in enumerate(centers):
-            obj = create_pos_node_object(
-                index=next_index + i,
-                location=center,
-                collection=collection,
-                name=f"POS_{next_index + i + 1:03d}",
-            )
-            created.append(obj)
-
-        _connect_pos_chain(created, append_tail=append_tail, closed=closed)
-        if created:
-            scene.pos_nodes_start_node = _pos_node_index(created[0] if closed and not append_tail else created[-1])
-
-        _update_view_layer(context)
-        _recalculate_pos_node_distances(scene)
-        for obj in context.scene.objects:
-            obj.select_set(False)
-        for obj in created:
-            obj.select_set(True)
-        if created:
-            context.view_layer.objects.active = created[0]
-        rebuild_pos_route_visuals(scene)
-        _update_view_layer(context)
-        return created, append_tail
-
-    def _ai_racing_line_points(self, scene):
-        points = []
-        for obj in _pos_ordered_ai_primary_nodes(scene):
-            if obj.type != "MESH" or not obj.data or len(obj.data.vertices) < 2:
-                points.append(obj.matrix_world.translation.copy())
-                continue
-            left = obj.matrix_world @ obj.data.vertices[0].co
-            right = obj.matrix_world @ obj.data.vertices[1].co
-            ratio = _display_ai_ratio(getattr(obj, "ai_racing_ratio", obj.get("ai_racing_ratio", 0.5)))
-            points.append(left.lerp(right, ratio))
-        return points
+    def draw(self, context):
+        self.layout.label(text="Select an open POS endpoint to continue its route.")
+        self.layout.prop(self, "replace_existing")
 
     def execute(self, context):
         scene = context.scene
-        ai_nodes = _pos_ordered_ai_primary_nodes(scene)
-        ai_points = self._ai_racing_line_points(scene)
-        if len(ai_points) >= 2:
-            closed = _ai_nodes_form_closed_loop(ai_nodes)
-            target_count = max(2, int(round(len(ai_points) * _pos_auto_density(scene))))
-            centers = _resample_closed_path_points(ai_points, target_count) if closed else _resample_path_points(ai_points, target_count)
-            created, append_tail = self._create_nodes_from_centers(context, centers, closed=closed)
-            if created is None:
+        _update_view_layer(context)
+        source = scene.pos_nodes_route_source
+        zones = sorted(
+            (obj for obj in context.selected_objects if makeitgood.has_flag(obj, "is_track_zone")),
+            key=lambda obj: (_track_zone_id(obj), obj.name),
+        )
+        ai_nodes = _pos_ordered_ai_primary_nodes(scene) if source != "ZONES" else []
+        entries = []
+        if source != "AI":
+            entries = _collision_bvh_entries(context, _collision_mesh_objects(scene))
+        density = _pos_auto_density(scene)
+        closed = False
+
+        if len(ai_nodes) >= 2:
+            closed = len(ai_nodes) >= 3 and _ai_node_index(ai_nodes[0]) in _ai_connections(ai_nodes[-1])[2:]
+            guides = _pos_ai_guides(ai_nodes, entries)
+            points = _pos_ai_collision_path(ai_nodes, guides, entries, zones, closed)
+            points = _dedupe_path_points(points, threshold=0.01, closed=closed)
+            centers = _pos_route_density(points, density, closed, entries)
+            description = f"{len(ai_nodes)} connected AI nodes"
+            if entries:
+                description += " with NCP correction"
+            if not closed and len(ai_nodes) < len(_ai_primary_nodes(scene)):
+                description += " (stopped at the end of the connected path)"
+        else:
+            if source == "AI":
+                self.report({'WARNING'}, "Connect at least two AI nodes from the AI start node.")
                 return {'CANCELLED'}
-            message = f"Created {len(created)} Pos Nodes from AI racing-line points."
-            if append_tail:
-                message += f" Continued from {append_tail.name}."
-            self.report({'INFO'}, message)
-            return {'FINISHED'}
+            if len(zones) < 2 or not entries:
+                self.report({'WARNING'}, "Provide a connected AI route or select at least two track zones with NCP collision.")
+                return {'CANCELLED'}
+            spacing = 12.0 / density
+            zone_points, missing, ignored, _ = _ordered_selected_track_zone_points(
+                entries, entries, zones, active_zone=context.active_object, spacing=spacing,
+            )
+            centers = _ai_automation_centerline(entries, entries, zone_points, spacing)
+            description = "selected track zones and NCP collision"
+            if missing or ignored:
+                description += f" ({len(missing)} missing floor, {ignored} alternative zones skipped)"
 
-        selected_zones = [
-            obj for obj in context.selected_objects
-            if getattr(obj, "is_track_zone", False) or obj.get("is_track_zone")
+        if len(centers) < (3 if closed else 2):
+            self.report({'WARNING'}, "Could not find enough distinct route points.")
+            return {'CANCELLED'}
+
+        existing = _pos_node_objects(scene)
+        tail = None
+        if existing and not self.replace_existing:
+            selected = set(context.selected_objects)
+            tails = [obj for obj in existing if obj in selected and not _pos_has_outgoing_connection(obj)]
+            if len(tails) != 1:
+                self.report({'WARNING'}, "Select one open POS endpoint or enable Replace Existing POS Nodes.")
+                return {'CANCELLED'}
+            tail = tails[0]
+            anchor = _pos_node_center_world(tail)
+            nearest = min(range(len(centers)), key=lambda i: (centers[i] - anchor).length_squared)
+            if closed:
+                centers = centers[nearest:] + centers[:nearest]
+            elif (centers[nearest] - anchor).length < 0.25:
+                centers = centers[nearest:]
+            if (centers[0] - anchor).length < 0.25:
+                centers = centers[1:]
+            if not centers:
+                self.report({'WARNING'}, "The selected endpoint already ends this route.")
+                return {'CANCELLED'}
+            if entries and not _ratio_line_segment_clear(entries, entries, anchor, centers[0], 12.0):
+                self.report({'WARNING'}, "No clear connection from the selected POS endpoint to the new route.")
+                return {'CANCELLED'}
+        elif existing and any(not o.is_editable or len(o.users_scene) != 1 or scene not in o.users_scene for o in existing):
+            self.report({'WARNING'}, "Cannot replace POS nodes shared with another scene or linked from a library.")
+            return {'CANCELLED'}
+
+        first = _pos_next_index(scene) if tail else 0
+        if first + len(centers) > 1024:
+            self.report({'WARNING'}, "This route exceeds 1024 POS nodes. Lower Auto Spacing or shorten the AI path.")
+            return {'CANCELLED'}
+        collection = ensure_pos_collection()
+        created = [
+            create_pos_node_object(index=i, location=center, collection=collection)
+            for i, center in enumerate(centers, start=first)
         ]
-        zones = sorted(selected_zones, key=lambda obj: (_track_zone_id(obj), obj.name))
-        spacing = _pos_automation_spacing_distance(scene)
+        if self.replace_existing:
+            for obj in existing:
+                mesh = obj.data
+                bpy.data.objects.remove(obj, do_unlink=True)
+                if isinstance(mesh, bpy.types.Mesh) and not mesh.users:
+                    bpy.data.meshes.remove(mesh)
+            for obj in created:
+                obj.name = f"POS_{_pos_node_index(obj) + 1:03d}"
+                obj.data.name = obj.name + "_Mesh"
+        if closed and tail and len(existing) == 1:
+            _connect_pos_chain([tail] + created, closed=True)
+            scene.pos_nodes_start_node = _pos_node_index(tail)
+        else:
+            _connect_pos_chain(created, append_tail=tail, closed=closed)
+            scene.pos_nodes_start_node = _pos_node_index(created[0] if closed and not tail else created[-1])
 
-        collision_meshes = _collision_mesh_objects(scene)
-        obstacle_meshes = _automation_obstacle_mesh_objects(scene, collision_meshes)
-
-        missing = []
-        if len(zones) < 2:
-            missing.append("at least two selected TRACK ZONES or two AI nodes")
-        if not collision_meshes:
-            missing.append("an imported .ncp collision mesh")
-        if missing:
-            self.report({'WARNING'}, "Automated Pos Nodes needs " + " and ".join(missing) + ".")
-            return {'CANCELLED'}
-
-        collision_bvhs = _collision_bvh_entries(context, collision_meshes)
-        if not collision_bvhs:
-            self.report({'WARNING'}, "Could not build collision data from the imported .ncp meshes.")
-            return {'CANCELLED'}
-        obstacle_bvhs = _collision_bvh_entries(context, obstacle_meshes) or collision_bvhs
-
-        active_zone = context.view_layer.objects.active
-        zone_points, missing_floor, ignored_zones, rotated_to_active = _ordered_selected_track_zone_points(
-            collision_bvhs,
-            obstacle_bvhs,
-            zones,
-            active_zone=active_zone,
-        )
-        if len(zone_points) < 2:
-            self.report({'WARNING'}, "Automated Pos Nodes could not find enough TRACK ZONES with nearby .ncp floor.")
-            return {'CANCELLED'}
-
-        zone_points = _path_corner_support_points(
-            collision_bvhs,
-            obstacle_bvhs,
-            zone_points,
-            spacing,
-            closed=False,
-        )
-        centers = _refine_collision_path(collision_bvhs, obstacle_bvhs, zone_points, spacing, closed=False)
-        centers = _smooth_collision_path(collision_bvhs, obstacle_bvhs, centers, spacing, closed=False)
-        if len(centers) < 2:
-            self.report({'WARNING'}, "Automated Pos Nodes could not create a usable collision path.")
-            return {'CANCELLED'}
-
-        created, append_tail = self._create_nodes_from_centers(context, centers)
-        if created is None:
-            return {'CANCELLED'}
-
-        message = f"Created {len(created)} Pos Nodes from {len(zone_points)} usable Track Zones and .ncp collision."
-        if append_tail:
-            message += f" Continued from {append_tail.name}."
-        if rotated_to_active:
-            message += " Started from the active Track Zone."
-        if missing_floor:
-            message += f" Skipped {len(missing_floor)} zone(s) without nearby .ncp floor."
-        if ignored_zones:
-            message += f" Ignored {ignored_zones} selected alternative/gapped zone(s)."
-        self.report({'INFO'}, message)
+        _update_view_layer(context)
+        _recalculate_pos_node_distances(scene)
+        route = ([tail] if tail else []) + created
+        if closed and (not tail or len(existing) == 1):
+            route.append(route[0])
+        review = []
+        if entries:
+            for start, end in zip(route, route[1:]):
+                a, b = _pos_node_center_world(start), _pos_node_center_world(end)
+                if not _ratio_line_segment_clear(entries, entries, a, b, 12.0):
+                    review.append(start)
+        for obj in context.selected_objects:
+            obj.select_set(False)
+        for obj in review or created:
+            obj.select_set(True)
+        context.view_layer.objects.active = (review or created)[0]
+        rebuild_pos_route_visuals(scene)
+        _update_view_layer(context)
+        message = f"Created {len(created)} POS nodes from {description}."
+        if tail:
+            message += f" Continued from {tail.name}."
+        if review:
+            message += f" Check NCP clearance after {len(review)} selected node(s), starting at {review[0].name}."
+        self.report({'WARNING'} if review else {'INFO'}, message)
         return {'FINISHED'}
 
 
@@ -6588,74 +6836,327 @@ class RenameAINodesSlot0Order(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class ReverseAINodes(bpy.types.Operator):
-    bl_idname = "object.reverse_ai_nodes"
-    bl_label = "Reverse AI Nodes"
-    bl_description = "Reverse AI node order, links, and green/red sides for reversed tracks"
+def _can_reverse_route(operator, nodes, links):
+    if len(nodes) < 2:
+        operator.report({'WARNING'}, "At least two nodes are needed to reverse a route.")
+    elif len(links) != len(nodes):
+        operator.report({'WARNING'}, "Multiple nodes have the same index. Fix duplicate indices before reversing.")
+    elif any(not obj.is_editable or len(obj.users_scene) > 1 for obj in nodes):
+        operator.report({'WARNING'}, "Cannot reverse nodes shared with another scene or linked from a library.")
+    else:
+        return True
+    return False
+
+
+def _opposite_route_end(anchor, links, direction):
+    """Keep the lap line on a circuit. Follow primary links to the far end of an open path."""
+    if any(i in links for i in links[anchor][1 - direction]):
+        return anchor
+    current = anchor
+    seen = set()
+    while current not in seen:
+        seen.add(current)
+        target = next((i for i in links[current][direction] if i in links), None)
+        if target is None:
+            return current
+        current = target
+    return anchor
+
+
+def _pos_branch_join(index, links):
+    """Find the old merge, which becomes the split on the reversed route."""
+    seen = set()
+    while index not in seen:
+        seen.add(index)
+        index = next((i for i in links[index][1] if i in links), None)
+        if index is None:
+            break
+        if len({i for i in links[index][0] if i in links}) > 1:
+            return index
+    return -1
+
+
+class ReversePosNodes(bpy.types.Operator):
+    bl_idname = "object.reverse_pos_nodes"
+    bl_label = "Reverse POS Nodes"
+    bl_description = "Reverse all position node links in this scene and recalculate distances to the finish"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        nodes = sorted(
-            [
-                obj for obj in context.scene.objects
-                if getattr(obj, "is_ai_node", False) or obj.get("is_ai_node")
-            ],
-            key=lambda obj: int(getattr(obj, "ai_node_index", obj.get("ai_node_index", 0))),
-        )
-        if not nodes:
-            self.report({'WARNING'}, "No AI node objects found in the scene.")
+        scene = context.scene
+        nodes = _pos_node_objects(scene)
+        links = {_pos_node_index(obj): (pos_connections(obj, "pos_prev_nodes"), pos_connections(obj, "pos_next_nodes"))
+                 for obj in nodes}
+        if not _can_reverse_route(self, nodes, links):
             return {'CANCELLED'}
 
-        by_index = {
-            int(getattr(obj, "ai_node_index", obj.get("ai_node_index", 0))): obj
-            for obj in nodes
-        }
-        reversed_wall_by_index = {}
+        finish = scene.pos_nodes_start_node
+        if finish not in links:
+            finish = _pos_node_index(nodes[-1])
+        finish = _opposite_route_end(finish, links, direction=0)
         for obj in nodes:
+            index = _pos_node_index(obj)
+            previous, following = links[index]
+            _set_pos_connections(obj, prev_nodes=following, next_nodes=previous)
+            if obj.pos_is_split_route:
+                obj.pos_route_start_index = _pos_branch_join(index, links)
+                obj["pos_route_start_index"] = obj.pos_route_start_index
+        scene.pos_nodes_start_node = finish
+        scene["pos_nodes_start_node"] = finish
+        _update_view_layer(context)
+        _recalculate_pos_node_distances(scene, nodes)
+        rebuild_pos_route_visuals(scene)
+        self.report({'INFO'}, f"Reversed direction for {len(nodes)} POS nodes.")
+        return {'FINISHED'}
+
+
+def _reversed_ai_walls(nodes, links):
+    # A FAN split only has one pair of wall bytes for both outgoing links.
+    # Retain the alternate pair in Blender while the split and walls stay
+    # unchanged, so a second reversal can restore distinct incoming walls.
+    key = "_ai_reverse_split_walls"
+    walls = {}
+    alternate = {}
+    for obj in nodes:
+        index = _ai_node_index(obj)
+        walls[index] = ai_wall_flags(obj)
+        saved = obj.get(key)
+        if saved is not None:
+            if tuple(saved[:4]) == (*links[index][1], *walls[index]):
+                alternate[index, saved[1]] = tuple(saved[4:])
+            del obj[key]
+
+    result = {}
+    for obj in nodes:
+        index = _ai_node_index(obj)
+        previous, _ = links[index]
+        incoming = [alternate.get((i, index), walls[i])[::-1]
+                    for i in previous if i in walls and i != index]
+        result[index] = incoming[0] if incoming else (0, 0)
+        if len(incoming) == 2 and incoming[0] != incoming[1]:
+            obj[key] = [*previous, *incoming[0], *incoming[1]]
+    return result
+
+
+def _reverse_ai_gate(obj, walls):
+    # The two line ratios are measured from the green side. Mirror them
+    # with the endpoints so both lines stay in the same world positions.
+    obj["_ai_suppress_geometry_update"] = True
+    try:
+        left, right = walls
+        obj.ai_left_wall_flags = left
+        obj.ai_left_wall = bool(left)
+        # The left-wall callback also synchronizes the opposite wall.
+        obj.ai_right_wall_flags = right
+        obj.ai_right_wall = bool(right)
+        obj.ai_green_speed, obj.ai_red_speed = obj.ai_red_speed, obj.ai_green_speed
+        obj.ai_racing_ratio = 1.0 - obj.ai_racing_ratio
+        obj.ai_overtake_ratio = 1.0 - obj.ai_overtake_ratio
+        obj["ai_racing_ratio"] = obj.ai_racing_ratio
+        obj["ai_overtake_ratio"] = obj.ai_overtake_ratio
+
+        if obj.type == "MESH" and len(obj.data.vertices) >= 2:
+            if obj.data.users > 1 or not obj.data.is_editable:
+                obj.data = obj.data.copy()
+            vertices = obj.data.vertices
+            vertices[0].co, vertices[1].co = vertices[1].co.copy(), vertices[0].co.copy()
+            _rebuild_ai_node_helper_vertices(obj)
+            update_ai_node_handles(obj)
+    finally:
+        obj["_ai_suppress_geometry_update"] = False
+
+
+class ReverseAINodes(bpy.types.Operator):
+    bl_idname = "object.reverse_ai_nodes"
+    bl_label = "Reverse AI Nodes"
+    bl_description = "Reverse all AI node links and swap the green and purple sides in this scene"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'
+
+    def execute(self, context):
+        scene = context.scene
+        nodes = _ai_node_objects(scene)
+        links = {}
+        joins = {}
+        for obj in nodes:
+            index = _ai_node_index(obj)
             connections = _ai_connections(obj)
-            source_index = _ai_node_index(obj)
-            wall_target = connections[2] if connections[2] in by_index else connections[3]
-            if wall_target not in by_index or wall_target == source_index:
-                continue
+            links[index] = (connections[:2], connections[2:])
+            # Manually created branches may only store the join on their last node.
+            if obj.ai_is_secondary_path and obj.ai_branch_join_index >= 0:
+                joins[obj.ai_branch_start_index] = obj.ai_branch_join_index
 
-            left_wall = bool(getattr(obj, "ai_left_wall", obj.get("ai_left_wall", False)))
-            right_wall = bool(getattr(obj, "ai_right_wall", obj.get("ai_right_wall", False)))
-            left_wall_flags = int(getattr(obj, "ai_left_wall_flags", obj.get("ai_left_wall_flags", 0)))
-            right_wall_flags = int(getattr(obj, "ai_right_wall_flags", obj.get("ai_right_wall_flags", 0)))
-            reversed_wall_by_index[wall_target] = (right_wall, left_wall, right_wall_flags, left_wall_flags)
+        if not _can_reverse_route(self, nodes, links):
+            return {'CANCELLED'}
 
+        walls = _reversed_ai_walls(nodes, links)
+        start = scene.ai_nodes_start_node
+        if start not in links:
+            start = _ai_start_index_for_naming(scene, nodes)
+        new_start = _opposite_route_end(start, links, direction=1)
+        total = scene.ai_nodes_total_dist
+        has_distances = total > 0 and any(obj.ai_track_dist > 0 for obj in nodes)
         for obj in nodes:
-            connections = list(getattr(obj, "ai_connections", obj.get("ai_connections", [-1, -1, -1, -1])))
-            while len(connections) < 4:
-                connections.append(-1)
-            reversed_connections = [connections[2], connections[3], connections[0], connections[1]]
-            obj.ai_connections = reversed_connections
-            obj["ai_connections"] = reversed_connections
+            index = _ai_node_index(obj)
+            previous, following = links[index]
+            _set_ai_connections(obj, following + previous)
 
-            left_wall, right_wall, left_wall_flags, right_wall_flags = reversed_wall_by_index.get(
-                _ai_node_index(obj),
-                (False, False, 0, 0),
-            )
-            obj.ai_left_wall = left_wall
-            obj.ai_right_wall = right_wall
-            obj.ai_left_wall_flags = left_wall_flags
-            obj.ai_right_wall_flags = right_wall_flags
-            obj["ai_left_wall_flags"] = left_wall_flags
-            obj["ai_right_wall_flags"] = right_wall_flags
+            _reverse_ai_gate(obj, walls[index])
 
-            if obj.type == "MESH" and len(obj.data.vertices) >= 2:
-                v0 = obj.data.vertices[0].co.copy()
-                obj.data.vertices[0].co = obj.data.vertices[1].co
-                obj.data.vertices[1].co = v0
-                obj.data.update()
-                update_ai_node_handles(obj)
+            if obj.ai_is_secondary_path:
+                split = obj.ai_branch_start_index
+                obj.ai_branch_start_index = joins.get(split, -1)
+                obj.ai_branch_join_index = split
+                obj["ai_branch_start_index"] = obj.ai_branch_start_index
+                obj["ai_branch_join_index"] = split
 
-            obj.ai_racing_ratio = 1.0 - float(getattr(obj, "ai_racing_ratio", obj.get("ai_racing_ratio", 0.5)))
-            obj.ai_overtake_ratio = 1.0 - float(getattr(obj, "ai_overtake_ratio", obj.get("ai_overtake_ratio", 0.5)))
+            distance = obj.ai_track_dist
+            if has_distances and (0 < distance < total or new_start != start):
+                obj.ai_track_dist = max(0.0, total - distance)
+                obj["ai_track_dist"] = obj.ai_track_dist
 
-        rebuild_ai_route_visuals(context.scene)
+        if new_start != start:
+            scene.ai_nodes_end_node = start
+            scene["ai_nodes_end_node"] = start
+            scene.ai_nodes_start_node = new_start
+            scene["ai_nodes_start_node"] = new_start
+            for obj in nodes:
+                if _ai_node_index(obj) == new_start:
+                    obj["ai_start_node"] = True
+                    obj.ai_start_node = True
+                    break
+        rebuild_ai_route_visuals(scene)
         self.report({'INFO'}, f"Reversed direction for {len(nodes)} AI node segments.")
         return {'FINISHED'}
+
+
+def _track_zone_groups(scene):
+    groups = {}
+    for obj in scene.objects:
+        if makeitgood.has_flag(obj, "is_track_zone"):
+            groups.setdefault(_track_zone_id(obj), []).append(obj)
+    return groups
+
+
+def _apply_zone_ids(operator, groups, mapping):
+    zones = [obj for old in mapping for obj in groups[old]]
+    if any(not obj.is_editable or len(obj.users_scene) > 1 for obj in zones):
+        operator.report({'WARNING'}, "Cannot renumber linked zones or zones shared between scenes.")
+        return {'CANCELLED'}
+
+    # Free generated names before a swap. Keep custom object and mesh names.
+    renames = []
+    for old, new in mapping.items():
+        group = sorted(groups[old], key=lambda obj: obj.name)
+        for i, obj in enumerate(group):
+            obj.track_zone_id = new
+            obj["track_zone_id"] = new
+            suffix = ""
+            if len(group) > 1:
+                suffix = string.ascii_lowercase[i] if i < 26 else f"_{i + 1}"
+            name = f"TZ{new}{suffix}"
+            if re.fullmatch(r"TZ\d+[a-z]?(?:_\d+)?(?:\.\d+)?", obj.name):
+                renames.append((obj, name))
+            mesh = obj.data
+            if (obj.type == 'MESH' and mesh.users == 1 and mesh.is_editable
+                    and re.fullmatch(r"TZ\d+[a-z]?(?:_\d+)?_Mesh[a-z]?(?:\.\d+)?", mesh.name)):
+                renames.append((mesh, name + "_Mesh"))
+    for i, (data, _) in enumerate(renames):
+        data.name = f"__TZ_rename_{i}"
+    for data, name in renames:
+        data.name = name
+
+    operator.report({'INFO'}, f"Updated {len(mapping)} IDs across {len(zones)} Track Zones.")
+    return {'FINISHED'}
+
+
+class ShiftTrackZoneIDs(bpy.types.Operator):
+    bl_idname = "object.shift_track_zone_ids"
+    bl_label = "Shift Track Zone IDs"
+    bl_description = "Move one zone ID to a new number and shift the other IDs by the same amount"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    from_id: IntProperty(name="Current ID", min=0, max=1023, default=1)
+    to_id: IntProperty(name="New ID", min=0, max=1023, default=0)
+    selected_only: BoolProperty(
+        name="Selected IDs Only",
+        description="Include every box sharing a selected zone ID",
+    )
+    wrap: BoolProperty(
+        name="Wrap Within Range",
+        description="When the new ID is inside the range, wrap past either end to keep the same range",
+        default=True,
+    )
+
+    def invoke(self, context, event):
+        groups = _track_zone_groups(context.scene)
+        if not groups:
+            self.report({'WARNING'}, "No Track Zones in this scene.")
+            return {'CANCELLED'}
+        active = context.active_object
+        if active and makeitgood.has_flag(active, "is_track_zone"):
+            self.from_id = _track_zone_id(active)
+        else:
+            self.from_id = 1 if 1 in groups else min(groups)
+        self.to_id = 0
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def check(self, context):
+        # Redraw the preview when a number or scope changes.
+        return True
+
+    def _plan(self, context, groups):
+        ids = set(groups)
+        if self.selected_only:
+            ids = {_track_zone_id(obj) for obj in context.selected_objects
+                   if makeitgood.has_flag(obj, "is_track_zone")}
+        if not ids:
+            return {}, "No Track Zones in this batch."
+        if self.from_id not in ids:
+            return {}, f"ID {self.from_id} is outside this batch."
+        offset = self.to_id - self.from_id
+        if not offset:
+            return {}, "Choose a different new ID."
+        low, high = min(ids), max(ids)
+        if self.wrap and low <= self.to_id <= high:
+            width = high - low + 1
+            mapping = {i: low + (i - low + offset) % width for i in ids}
+        else:
+            if low + offset < 0 or high + offset > 1023:
+                return {}, "The shift would exceed the ID range 0–1023."
+            mapping = {i: i + offset for i in ids}
+        conflicts = set(mapping.values()) & (groups.keys() - ids)
+        if conflicts:
+            return {}, f"ID {min(conflicts)} is used outside this batch."
+        return mapping, ""
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "selected_only")
+        row = layout.row(align=True)
+        row.prop(self, "from_id")
+        row.prop(self, "to_id")
+        layout.prop(self, "wrap")
+        groups = _track_zone_groups(context.scene)
+        mapping, error = self._plan(context, groups)
+        if error:
+            layout.label(text=error, icon="INFO")
+            return
+        count = sum(len(groups[i]) for i in mapping)
+        layout.label(text=f"{len(mapping)} zone IDs across {count} boxes")
+        examples = sorted({min(mapping), self.from_id, max(mapping)})
+        layout.label(text="     ".join(f"{i} → {mapping[i]}" for i in examples))
+
+    def execute(self, context):
+        groups = _track_zone_groups(context.scene)
+        mapping, error = self._plan(context, groups)
+        if error:
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        return _apply_zone_ids(self, groups, mapping)
 
 
 class ReverseTrackZone(bpy.types.Operator):
@@ -6665,55 +7166,13 @@ class ReverseTrackZone(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        # Gather all track zone IDs
-        track_zone_objects = [obj for obj in context.scene.objects if obj.is_track_zone]
-        if not track_zone_objects:
-            self.report({'WARNING'}, "No Track Zone objects found in the scene.")
+        groups = _track_zone_groups(context.scene)
+        if not groups:
+            self.report({'WARNING'}, "No Track Zones in this scene.")
             return {'CANCELLED'}
+        total = min(groups) + max(groups)
+        return _apply_zone_ids(self, groups, {i: total - i for i in groups})
 
-        track_zone_ids = [obj.track_zone_id for obj in track_zone_objects]
-        if not track_zone_ids:
-            self.report({'WARNING'}, "No Track Zone IDs found.")
-            return {'CANCELLED'}
-
-        min_id = min(track_zone_ids)
-        max_id = max(track_zone_ids)
-
-        # Reverse the track zone IDs
-        id_map = {}  # To track renaming
-        for obj in track_zone_objects:
-            original_id = obj.track_zone_id
-            reversed_id = max_id - (original_id - min_id)
-            obj.track_zone_id = reversed_id
-
-            # Prepare name
-            base_name = f"TZ{reversed_id}"
-            if reversed_id not in id_map:
-                id_map[reversed_id] = 0
-            else:
-                id_map[reversed_id] += 1
-
-            # Suffix handling
-            suffix = string.ascii_lowercase[id_map[reversed_id]] if id_map[reversed_id] > 0 else ""
-            new_name = f"{base_name}{suffix}"
-
-            obj.name = new_name
-
-        # Remove any unwanted ".001", ".002", etc., suffixes
-        self.remove_numeric_suffixes(track_zone_objects)
-
-        self.report({'INFO'}, f"Reversed and renamed {len(track_zone_objects)} Track Zone objects.")
-        return {'FINISHED'}
-
-    def remove_numeric_suffixes(self, objects):
-        for obj in objects:
-            original_name = obj.name
-            # Check and remove Blender's automatic numeric suffix (like ".001")
-            if obj.name.endswith(".001") or obj.name.endswith(".002") or obj.name.endswith(".003"):  # and so on
-                base_name = obj.name.rsplit(".", 1)[0]
-                # Ensure the new name isn't already taken by another object
-                if not bpy.data.objects.get(base_name):
-                    obj.name = base_name
 
 class DuplicateTrackZone(bpy.types.Operator):
     bl_idname = "object.duplicate_track_zone"
@@ -6773,31 +7232,12 @@ class DuplicateTrackZone(bpy.types.Operator):
 class CreateTrigger(bpy.types.Operator):
     bl_idname = "mesh.create_trigger"
     bl_label = "Create Trigger"
+    bl_description = "Creates a trigger at the 3D cursor's location"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         scene = context.scene
-        trigger_type = int(scene.new_trigger_type)
-        
-        # Logic to create the trigger using the selected trigger type
-        trigger_obj = create_trigger(trigger_type=trigger_type)
-
-        # Ensure the TRIGGERS collection exists
-        triggers_collection_name = 'TRIGGERS'
-        if triggers_collection_name not in bpy.data.collections:
-            triggers_collection = bpy.data.collections.new(triggers_collection_name)
-            bpy.context.scene.collection.children.link(triggers_collection)
-        else:
-            triggers_collection = bpy.data.collections[triggers_collection_name]
-
-        # Check if the object is already linked to the collection
-        if trigger_obj.name not in triggers_collection.objects:
-            # Add the created trigger object to the TRIGGERS collection
-            triggers_collection.objects.link(trigger_obj)
-
-        # Unlink from the main scene collection if it is linked there
-        if trigger_obj.name in bpy.context.scene.collection.objects:
-            bpy.context.scene.collection.objects.unlink(trigger_obj)
-        
+        create_trigger(location=scene.cursor.location, trigger_type=int(scene.new_trigger_type))
         return {'FINISHED'}
 
 class DuplicateTrigger(bpy.types.Operator):
@@ -6847,55 +7287,25 @@ class DuplicateTrigger(bpy.types.Operator):
 class CopyTrigger(bpy.types.Operator):
     bl_idname = "object.copy_trigger"
     bl_label = "Copy Trigger Properties"
-    bl_description = "Copy the trigger properties (type, flag low, flag high) from the selected object"
 
     def execute(self, context):
-        obj = context.object
-        
-        if not obj or not obj.get("is_trigger"):
-            self.report({'WARNING'}, "No trigger object selected")
+        if makeitgood.kind_of(context.object) != "TRI":
+            self.report({'WARNING'}, "Select a trigger to copy.")
             return {'CANCELLED'}
-        
-        # Store the properties in a temporary storage on the scene as a dictionary
-        context.scene['copied_trigger_properties'] = {
-            'trigger_type': obj.get("trigger_type"),
-            'flag_low': obj.get("flag_low"),
-            'flag_high': obj.get("flag_high"),
-        }
+        return bpy.ops.object.copy_makeitgood()
 
-        self.report({'INFO'}, "Trigger properties copied")
-        return {'FINISHED'}
-    
+
 class PasteTrigger(bpy.types.Operator):
     bl_idname = "object.paste_trigger"
     bl_label = "Paste Trigger Properties"
-    bl_description = "Paste the copied trigger properties (type, flag low, flag high) to the selected object"
+    bl_options = {'UNDO'}
 
     def execute(self, context):
-        obj = context.object
-        
-        if not obj or not obj.get("is_trigger"):
-            self.report({'WARNING'}, "No trigger object selected")
+        clipboard = context.window_manager.get("rv_mig_clipboard")
+        if not clipboard or clipboard.get("kind") != "TRI":
+            self.report({'WARNING'}, "Copy a trigger first.")
             return {'CANCELLED'}
-        
-        # Retrieve the stored properties from the scene
-        copied_properties = context.scene.get('copied_trigger_properties', None)
-        
-        if not copied_properties:
-            self.report({'WARNING'}, "No copied trigger properties found")
-            return {'CANCELLED'}
-        
-        # Paste the properties to the selected object
-        obj["trigger_type"] = copied_properties.get('trigger_type', obj.get("trigger_type"))
-        obj["flag_low"] = copied_properties.get('flag_low', obj.get("flag_low"))
-        obj["flag_high"] = copied_properties.get('flag_high', obj.get("flag_high"))
-        
-        # Optionally, you can trigger an update or redraw if necessary
-        context.area.tag_redraw()
-
-        self.report({'INFO'}, "Trigger properties pasted")
-        return {'FINISHED'}
-
+        return makeitgood.apply_to_mesh(self, context, "TRI", clipboard["values"].to_dict())
 
 
 def _safe_fob_type_name(obj_id):
@@ -7185,21 +7595,7 @@ class ButtonHullSphere(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
-        center = scene.cursor.location
-        radius = to_revolt_scale(0.1)
-        filename = "Hull_Sphere"
-
-        ob = create_sphere(scene, center, radius, "Hull_Sphere")
-
-        # Link only if it is not linked anywhere yet
-        if not ob.users_collection:
-            context.collection.objects.link(ob)
-        else:
-            self.report({'WARNING'}, f"'{ob.name}' is already linked")
-            return {'CANCELLED'}
-
-        ob["is_hull_sphere"] = True
-        ob.is_hull_sphere = True
+        ob = create_sphere(scene, scene.cursor.location, radius=0.1)
         scene.is_hull_sphere = True  # Mark scene property
 
         ob.select_set(True)
@@ -7371,7 +7767,8 @@ class CreateLight(bpy.types.Operator):
             mesh = bpy.data.meshes.new(name + "_Mesh")
             obj = bpy.data.objects.new(name, mesh)
             bm = bmesh.new()
-            bmesh.ops.create_cube(bm, size=1.0)
+            # Scale 0.32 represents a half-size of 32 Re-Volt units.
+            bmesh.ops.create_cube(bm, size=2.0)
             bmesh.ops.delete(bm, geom=bm.faces[:], context='FACES_ONLY')
             bm.to_mesh(mesh)
             bm.free()
@@ -7923,12 +8320,8 @@ def ensure_vertex_layer_material(name: str, kind: str = 'COL'):
 # -------------------------------------------------------------------------
 
 class MaterialAssignmentHelper:
-    car_parts_prefixes = ["body", "wheel", "axle", "spring", "pin", "spinner"]
-
     def _is_car_part(self, obj):
-        return getattr(obj, "is_car_part", False) or any(
-            prefix in obj.name.lower() for prefix in self.car_parts_prefixes
-        )
+        return is_car_part(obj)
 
     def _is_hull_part(self, obj):
         # 1) Blender custom properties / attributes (your hull operators set these)
@@ -8009,6 +8402,10 @@ class MaterialAssignmentHelper:
         return clean_model_base_name(obj.name, truncate=False)
 
     def get_current_base_name(self, obj):
+        if getattr(obj, 'is_model', False):
+            return model_settings.binding(obj, bpy.context.scene)[1]
+        if obj.get('rv_material_base'):
+            return obj['rv_material_base']
         if obj.get("is_instance") and "fin_texture_base" in obj:
             _d(f"[BASE] Using fin_texture_base: {obj['fin_texture_base']} for {obj.name}")
             return obj["fin_texture_base"]
@@ -8019,25 +8416,6 @@ class MaterialAssignmentHelper:
             base = clean_model_base_name(car_tex)
             _d(f"[BASE] Car part {obj.name}: selected_car_texture='{car_tex}' -> base='{base}'")
             return base
-
-        model_name = clean_model_base_name(obj.name, truncate=False)
-        _d(f"[BASE] obj={obj.name} model_name={model_name}, is_model={obj.get('is_model', False)}")
-
-        if obj.get("is_model", False):
-            scene = bpy.context.scene
-            for i in range(MAX_MODEL_SLOTS):
-                slot_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                tex_mode = get_scene_value(scene, f"m_texture_mode_{i}", "")
-                tex_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-                _d(f"[BASE] Slot {i}: m_model_name='{slot_name}', mode='{tex_mode}', path='{tex_path}'")
-
-                if clean_model_base_name(slot_name, truncate=False) == model_name:
-                    if tex_mode == "LEVEL_TEXTURES":
-                        return os.path.basename(tex_path.rstrip("/\\")).lower()
-                    elif tex_mode == "TEXTURE_NAME":
-                        return os.path.splitext(os.path.basename(tex_path))[0].lower()
-                    else:
-                        return model_name
 
         return self.get_base_name_for_layers(obj)
 
@@ -8052,6 +8430,16 @@ class MaterialAssignmentHelper:
 
         # Safety first: prevent slot type weirdness from crashing the run
         sanitize_material_slots(obj)
+
+        # Repair names stripped by older export/rename tools without rebuilding
+        # or replacing their shader graphs. Blender keeps genuine name clashes
+        # distinct with a suffix after _TexVC.
+        for mat in obj.data.materials:
+            if common.is_tex_vc_material(mat) and not re.sub(r'\.\d{3,}$', '', mat.name).lower().endswith('_texvc'):
+                image = next((node.image for node in mat.node_tree.nodes
+                              if node.type == 'TEX_IMAGE' and node.image), None)
+                if image:
+                    mat.name = common.texture_material_name(mat, image.name)
 
         # 0) Make sure UV texture materials exist & are assigned first
         try:
@@ -8090,7 +8478,7 @@ class MaterialAssignmentHelper:
                 continue
 
             # Base name from the texture material
-            base_name = orig_mat.name or ""
+            base_name = re.sub(r'\.\d{3,}$', '', orig_mat.name or "")
             if base_name.lower().endswith(".bmp"):
                 base_name = base_name[:-4]
             if base_name.endswith("_Col"):
@@ -8223,8 +8611,7 @@ class MaterialAssignmentHelper:
     # -------------------------------------------------------------------------
 
     def _is_tex_vc_mat(self, mat):
-        nm = mat_name(mat)
-        return bool(nm and isinstance(nm, str) and nm.endswith("_TexVC"))
+        return common.is_tex_vc_material(mat)
 
     def _remove_unreferenced_tex_vc_slots(self, obj):
         mesh = obj.data
@@ -8316,31 +8703,14 @@ class MaterialAssignmentHelper:
         source_mode = ""
         matched = False
 
-        if obj.get("is_model", False):
-            for i in range(MAX_MODEL_SLOTS):
-                nm = get_scene_value(scene, f"m_model_name_{i}", "")
-                if not nm:
-                    continue
-                if clean_model_base_name(nm) in clean_model_base_name(obj.name):
-                    source_mode = get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-                    p = get_scene_value(scene, f"m_texture_path_{i}", "")
-                    if source_mode == "TEXTURE_NAME":
-                        base_name = os.path.splitext(os.path.basename(p))[0].lower()
-                    elif source_mode == "LEVEL_TEXTURES":
-                        base_name = os.path.basename(p.rstrip("/\\")).lower()
-                    matched = True
-                    break
+        if getattr(obj, 'is_model', False):
+            source_mode, base_name = model_settings.binding(obj, scene)
+            matched = True
 
         is_car_part = self._is_car_part(obj)
         if not matched and not is_car_part:
-            if obj.get("is_instance") and "fin_texture_base" in obj:
-                base_name = obj["fin_texture_base"]
-            else:
-                base_prop = get_scene_value(scene, "level_texture_base", "")
-                if base_prop:
-                    base_name = os.path.splitext(base_prop.strip().lower())[0]
-                else:
-                    base_name = clean_model_base_name(obj.name, truncate=False)
+            from .common import object_texture_base
+            base_name = object_texture_base(obj, scene) or clean_model_base_name(obj.name, truncate=False)
             source_mode = "LEVEL_TEXTURES"
 
         if not matched and is_car_part:
@@ -8457,38 +8827,17 @@ class MaterialAssignmentHelper:
         source_mode = ""
         matched = False
 
-        if obj.get("is_model", False):
-            for i in range(MAX_MODEL_SLOTS):
-                slot_model_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                if not slot_model_name:
-                    continue
-
-                if clean_model_base_name(slot_model_name) in clean_model_base_name(obj.name):
-                    source_mode = get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-                    texture_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-
-                    if source_mode == "TEXTURE_NAME":
-                        base_name = os.path.splitext(os.path.basename(texture_path))[0].lower()
-                    elif source_mode == "LEVEL_TEXTURES":
-                        base_name = os.path.basename(texture_path.rstrip("/\\")).lower()
-
-                    matched = True
-                    _d(f"[UV] {obj.name} matched model slot {i}: mode={source_mode} base='{base_name}' path='{texture_path}'")
-                    break
+        if getattr(obj, 'is_model', False):
+            source_mode, base_name = model_settings.binding(obj, scene)
+            matched = True
 
         is_car_part = self._is_car_part(obj)
         selected_car = _scene_str(scene, "selected_car_texture", "car.bmp")  # FIX: '' -> 'car.bmp'
         car_material = ensure_material_for_image(selected_car) if is_car_part else None
 
         if not matched and not is_car_part:
-            if obj.get("is_instance") and "fin_texture_base" in obj:
-                base_name = obj["fin_texture_base"]
-            else:
-                base_prop = get_scene_value(scene, "level_texture_base", "")
-                if base_prop:
-                    base_name = os.path.splitext(base_prop.strip().lower())[0]
-                else:
-                    base_name = clean_model_base_name(obj.name, truncate=False)
+            from .common import object_texture_base
+            base_name = object_texture_base(obj, scene) or clean_model_base_name(obj.name, truncate=False)
             source_mode = "LEVEL_TEXTURES"
 
         if not matched and is_car_part:
@@ -8547,6 +8896,8 @@ class MaterialAssignmentHelper:
         _d(f"[REG] assign_regular_materials: {obj.name} suffix={material_suffix}")
 
         base_name = self.get_current_base_name(obj)
+        if (self._is_car_part(obj) or obj.get('rv_material_target') in {'W', 'FIN'} or obj.is_instance) and material_suffix in {'_Col', '_Alpha'}:
+            base_name = clean_model_base_name(obj.name, truncate=False)
         potential_names = [
             f"{base_name}{material_suffix}",
             f"{base_name}.prm{material_suffix}",
@@ -8560,9 +8911,10 @@ class MaterialAssignmentHelper:
         if not material:
             material = bpy.data.materials.get(material_suffix)
 
-        # NEW: if still not found, create one for COL or ALPHA
-        if not material and material_suffix in {'_Col', '_Alpha'}:
-            target_name = potential_names[0]  # e.g. 'car_Col' or 'car_Alpha'
+        # Rebuild previews too: older FIN exports created transparent _Col
+        # materials, but isolated Col/Alpha views must always be opaque.
+        if material_suffix in {'_Col', '_Alpha'}:
+            target_name = material.name if material else potential_names[0]
             kind = 'COL' if material_suffix == '_Col' else 'ALPHA'
             material = ensure_vertex_layer_material(target_name, kind)
             _d(f"[REG] created '{material.name}' for kind={kind}")
@@ -8841,12 +9193,8 @@ class MaterialAssignment(bpy.types.Operator):
     bl_label = "Assign Materials to Selected Meshes"
     bl_options = {'REGISTER', 'UNDO'}
 
-    car_parts_prefixes = ["body", "wheel", "axle", "spring", "pin", "spinner"]
-
     def _is_car_part(self, obj):
-        return getattr(obj, "is_car_part", False) or any(
-            prefix in obj.name.lower() for prefix in self.car_parts_prefixes
-        )
+        return is_car_part(obj)
 
     def _find_level_texture_material(self, base_name, tex_num):
         """
@@ -8932,6 +9280,10 @@ class MaterialAssignment(bpy.types.Operator):
         return clean_model_base_name(obj.name)
 
     def get_current_base_name(self, obj):
+        if getattr(obj, 'is_model', False):
+            return model_settings.binding(obj, bpy.context.scene)[1]
+        if obj.get('rv_material_base'):
+            return obj['rv_material_base']
         if obj.get("is_instance") and "fin_texture_base" in obj:
             return obj["fin_texture_base"]
 
@@ -8939,23 +9291,6 @@ class MaterialAssignment(bpy.types.Operator):
             scene = bpy.context.scene
             car_tex = _scene_str(scene, "selected_car_texture", "car.bmp")
             return clean_model_base_name(car_tex)
-
-        model_name = clean_model_base_name(obj.name, truncate=False)
-
-        if obj.get("is_model", False):
-            scene = bpy.context.scene
-            for i in range(MAX_MODEL_SLOTS):
-                slot_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                tex_mode = get_scene_value(scene, f"m_texture_mode_{i}", "")
-                tex_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-
-                if clean_model_base_name(slot_name, truncate=False) == model_name:
-                    if tex_mode == "LEVEL_TEXTURES":
-                        return os.path.basename(tex_path.rstrip("/\\")).lower()
-                    elif tex_mode == "TEXTURE_NAME":
-                        return os.path.splitext(os.path.basename(tex_path))[0].lower()
-                    else:
-                        return model_name
 
         return self.get_base_name_for_layers(obj)
 
@@ -9009,38 +9344,16 @@ class MaterialAssignment(bpy.types.Operator):
         source_mode = ""
 
         matched = False
-        model_slot_index = -1
 
-        if "is_model" in obj and obj["is_model"]:
-            for i in range(MAX_MODEL_SLOTS):
-                slot_model_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                if not slot_model_name:
-                    continue
-
-                if clean_model_base_name(slot_model_name) in clean_model_base_name(obj.name):
-                    source_mode = get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-                    texture_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-                    model_slot_index = i
-
-                    if source_mode == "TEXTURE_NAME":
-                        base_name_for_texture = os.path.splitext(os.path.basename(texture_path))[0].lower()
-                    elif source_mode == "LEVEL_TEXTURES":
-                        base_name_for_texture = os.path.basename(texture_path.rstrip("/\\")).lower()
-
-                    matched = True
-                    break
+        if getattr(obj, 'is_model', False):
+            source_mode, base_name_for_texture = model_settings.binding(obj, scene)
+            matched = True
 
         is_car_part = self._is_car_part(obj)
         car_material = ensure_material_for_image(get_scene_value(scene, "selected_car_texture", "car.bmp")) if is_car_part else None
         if not matched and not is_car_part:
-            if obj.get("is_instance") and "fin_texture_base" in obj:
-                base_name_for_texture = obj["fin_texture_base"]
-            else:
-                base_prop = get_scene_value(scene, "level_texture_base", "")
-                if base_prop:
-                    base_name_for_texture = os.path.splitext(base_prop.strip().lower())[0]
-                else:
-                    base_name_for_texture = clean_model_base_name(obj.name)
+            from .common import object_texture_base
+            base_name_for_texture = object_texture_base(obj, scene) or clean_model_base_name(obj.name, truncate=False)
             source_mode = "LEVEL_TEXTURES"
 
         if not matched and is_car_part:
@@ -9129,6 +9442,8 @@ class MaterialAssignment(bpy.types.Operator):
 
     def assign_regular_materials(self, obj, material_suffix):
         base_name = self.get_current_base_name(obj)
+        if (self._is_car_part(obj) or obj.get('rv_material_target') in {'W', 'FIN'} or obj.is_instance) and material_suffix in {'_Col', '_Alpha'}:
+            base_name = clean_model_base_name(obj.name, truncate=False)
 
         potential_names = [
             f"{base_name}{material_suffix}",
@@ -9145,9 +9460,9 @@ class MaterialAssignment(bpy.types.Operator):
         if not material:
             material = bpy.data.materials.get(material_suffix)
 
-        # NEW: create when missing for COL/ALPHA
-        if not material and material_suffix in {'_Col', '_Alpha'}:
-            target_name = potential_names[0]
+        # Repair legacy transparent preview materials as well as missing ones.
+        if material_suffix in {'_Col', '_Alpha'}:
+            target_name = material.name if material else potential_names[0]
             kind = 'COL' if material_suffix == '_Col' else 'ALPHA'
             material = ensure_vertex_layer_material(target_name, kind)
 
@@ -9197,12 +9512,8 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
     bl_label = "Assign Materials Automatically"
     bl_options = {'REGISTER', 'UNDO'}
 
-    car_parts_prefixes = ["body", "wheel", "axle", "spring", "pin", "spinner"]
-
     def _is_car_part(self, obj):
-        return getattr(obj, "is_car_part", False) or any(
-            prefix in obj.name.lower() for prefix in self.car_parts_prefixes
-        )
+        return is_car_part(obj)
 
     def _find_level_texture_material(self, base_name, tex_num):
         """
@@ -9240,11 +9551,14 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
 
         return None
 
+    selected_only: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
+
     def execute(self, context):
         if bpy.context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
 
-        mesh_objects = [obj for obj in bpy.data.objects if obj.type == 'MESH']
+        objects = context.selected_objects if self.selected_only else bpy.data.objects
+        mesh_objects = [obj for obj in objects if obj.type == 'MESH']
         if not mesh_objects:
             self.report({'WARNING'}, "No mesh objects found in the scene.")
             return {'CANCELLED'}
@@ -9289,6 +9603,10 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
         return clean_model_base_name(obj.name)
 
     def get_current_base_name(self, obj):
+        if getattr(obj, 'is_model', False):
+            return model_settings.binding(obj, bpy.context.scene)[1]
+        if obj.get('rv_material_base'):
+            return obj['rv_material_base']
         if obj.get("is_instance") and "fin_texture_base" in obj:
             print(f"[DEBUG] Using fin_texture_base: {obj['fin_texture_base']} for {obj.name}")
             return obj["fin_texture_base"]
@@ -9297,25 +9615,6 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
             scene = bpy.context.scene
             car_tex = get_scene_value(scene, "selected_car_texture", "car.bmp")
             return clean_model_base_name(car_tex)
-
-        model_name = clean_model_base_name(obj.name, truncate=False)
-        print(f"[DEBUG] checking model_name={model_name}, obj['is_model']={obj.get('is_model', False)}")
-
-        if obj.get("is_model", False):
-            scene = bpy.context.scene
-            for i in range(MAX_MODEL_SLOTS):
-                slot_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                tex_mode = get_scene_value(scene, f"m_texture_mode_{i}", "")
-                tex_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-                print(f"[DEBUG] Slot {i}: m_model_name = '{slot_name}', mode = '{tex_mode}', path = '{tex_path}'")
-
-                if clean_model_base_name(slot_name, truncate=False) == model_name:
-                    if tex_mode == "LEVEL_TEXTURES":
-                        return os.path.basename(tex_path.rstrip("/\\")).lower()
-                    elif tex_mode == "TEXTURE_NAME":
-                        return os.path.splitext(os.path.basename(tex_path))[0].lower()
-                    else:
-                        return model_name
 
         return self.get_base_name_for_layers(obj)
 
@@ -9413,27 +9712,10 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
         source_mode = ""
 
         matched = False
-        model_slot_index = -1
 
-        if "is_model" in obj and obj["is_model"]:
-            for i in range(MAX_MODEL_SLOTS):
-                slot_model_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                if not slot_model_name:
-                    continue
-
-                if clean_model_base_name(slot_model_name) in clean_model_base_name(obj.name):
-                    source_mode = get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-                    texture_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-                    model_slot_index = i
-
-                    if source_mode == "TEXTURE_NAME":
-                        base_name_for_texture = os.path.splitext(os.path.basename(texture_path))[0].lower()
-                    elif source_mode == "LEVEL_TEXTURES":
-                        base_name_for_texture = os.path.basename(texture_path.rstrip("/\\")).lower()
-
-                    matched = True
-                    print(f"[IMPEXP][UV] Matched .m model slot {i} → name={slot_model_name}, base={base_name_for_texture}")
-                    break
+        if getattr(obj, 'is_model', False):
+            source_mode, base_name_for_texture = model_settings.binding(obj, scene)
+            matched = True
 
         is_car_part = self._is_car_part(obj)
 
@@ -9442,14 +9724,8 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
         car_material = ensure_material_for_image(selected_car) if is_car_part else None
 
         if not matched and not is_car_part:
-            if obj.get("is_instance") and "fin_texture_base" in obj:
-                base_name_for_texture = obj["fin_texture_base"]
-            else:
-                base_prop = get_scene_value(scene, "level_texture_base", "")
-                if base_prop:
-                    base_name_for_texture = os.path.splitext(base_prop.strip().lower())[0]
-                else:
-                    base_name_for_texture = clean_model_base_name(obj.name)
+            from .common import object_texture_base
+            base_name_for_texture = object_texture_base(obj, scene) or clean_model_base_name(obj.name, truncate=False)
             source_mode = "LEVEL_TEXTURES"
 
         if not matched and is_car_part:
@@ -9546,6 +9822,8 @@ class MaterialAssignmentImportExport(MaterialAssignmentHelper, bpy.types.Operato
 
     def assign_regular_materials(self, obj, material_suffix):
         base_name = self.get_current_base_name(obj)
+        if (self._is_car_part(obj) or obj.get('rv_material_target') in {'W', 'FIN'} or obj.is_instance) and material_suffix in {'_Col', '_Alpha'}:
+            base_name = clean_model_base_name(obj.name, truncate=False)
 
         potential_names = [
             f"{base_name}{material_suffix}",
@@ -9646,41 +9924,34 @@ class TextureAssigner(bpy.types.Operator):
             msg_box(f"Texture {self.texture_name} not found.", icon="ERROR")
             return {'CANCELLED'}
 
-        for obj in selected_objects:
-            if obj.type == 'MESH':
-                self.assign_texture_to_object(obj, image)
+        # Keep the same skin when material previews or export reassign materials.
+        set_scene_value(context.scene, "selected_car_texture", image.name)
+        choice = context.scene.material_choice
+        if choice not in {'UV_TEX', 'TEX_VC'}:
+            choice = 'TEX_VC'
+        context.scene.material_choice = choice
+
+        # The material helper writes mesh data, so flush Edit mode first.
+        original_mode = context.object.mode if context.object else 'OBJECT'
+        if original_mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            helper = MaterialAssignmentHelper()
+            textures = helper.get_existing_textures()
+            for obj in selected_objects:
+                # A skin can also be applied to a manually named car part.
+                obj.is_car_part = True
+                obj['rv_material_target'] = 'CAR'
+                # Do not alter unselected objects that share this mesh datablock.
+                if obj.data.users > 1:
+                    obj.data = obj.data.copy()
+                helper.update_material_assignment(obj, textures, choice)
+                print(f"Assigned texture {image.name} to {obj.name}")
+        finally:
+            if original_mode != 'OBJECT':
+                bpy.ops.object.mode_set(mode=original_mode)
 
         return {'FINISHED'}
-
-    def assign_texture_to_object(self, obj, image):
-        if obj.data.materials:
-            mat = obj.data.materials[0]  # Assuming first material is the one to modify
-        else:
-            mat = bpy.data.materials.new(name="Material")
-            obj.data.materials.append(mat)
-
-        if not mat.use_nodes:
-            mat.use_nodes = True
-        
-        nodes = mat.node_tree.nodes
-        links = mat.node_tree.links
-
-        # Remove any existing texture nodes
-        for node in nodes:
-            if node.type == 'TEX_IMAGE':
-                nodes.remove(node)
-
-        # Add new texture node
-        tex_image_node = nodes.new(type='ShaderNodeTexImage')
-        tex_image_node.image = image
-        tex_image_node.label = "Assigned Texture"
-
-        # Connect to the principled BSDF node
-        bsdf_node = nodes.get("Principled BSDF")
-        if bsdf_node:
-            links.new(tex_image_node.outputs['Color'], bsdf_node.inputs['Base Color'])
-
-        print(f"Assigned texture {image.name} to {obj.name}")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self)
@@ -9744,6 +10015,7 @@ class TexturesLoadFromDisk(bpy.types.Operator, ImportHelper):
 class SetFaceTextureNumber(bpy.types.Operator):
     bl_idname = "mesh.set_face_texnum"
     bl_label = "Set Face Texture Numbers From Materials"
+    bl_options = {'REGISTER', 'UNDO'}
     bl_description = (
         "Sets each face's 'Texture Number' based on the material's image suffix "
         "(base + letters). Also supports numeric names (e.g. '0', '12', '0.bmp'). "
@@ -9758,79 +10030,41 @@ class SetFaceTextureNumber(bpy.types.Operator):
     )
 
     def invoke(self, context, event):
+        if not self.properties.is_property_set('texture_base'):
+            self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
         return context.window_manager.invoke_props_dialog(self)
 
+    def draw(self, context):
+        self.layout.prop(self, "texture_base")
+        self.layout.label(text="Example: tracka.bmp uses the base 'track'.")
+        self.layout.label(text="Leave blank for a.bmp or numbered textures.")
+
     def execute(self, context):
+        # Direct execution skips invoke(), but should still use the saved track name.
+        # An explicitly supplied empty base remains valid for bare texture names.
+        if not self.properties.is_property_set('texture_base'):
+            self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
+        self.texture_base = self.texture_base.strip().lower()
+        if self.texture_base:
+            set_scene_value(context.scene, 'level_texture_base', self.texture_base)
         import bpy
         import bmesh
 
-        try:
-            from .common import TEX_PAGES_MAX
-        except Exception:
-            TEX_PAGES_MAX = 64  # fallback if not available
-
         base = self.texture_base.lower().strip()
-
-        # Convert a base+suffix into a texture number (0..TEX_PAGES_MAX-1).
-        # Supports:
-        # - Alphabetic suffixes: a..z => 0..25, aa..zz => 26..701 (clamped)
-        # - Numeric suffixes: "0", "12", "0.bmp", etc. => corresponding integer (clamped)
-        # If base is empty, the entire name (minus extension) is treated as the suffix.
-        def suffix_to_texnum(image_name: str) -> int:
-            name = image_name.lower()
-
-            # Strip common extensions (bmp, png, jpg, jpeg, tga, dds)
-            for ext in (".bmp", ".png", ".jpg", ".jpeg", ".tga", ".dds"):
-                if name.endswith(ext):
-                    name = name[: -len(ext)]
-                    break
-
-            # Separate base and suffix
-            if base:
-                if not name.startswith(base):
-                    return -1
-                suffix = name[len(base):]
-            else:
-                suffix = name
-
-            suffix = suffix.strip()
-            if not suffix:
-                return -1
-
-            # First, try alphabetic mapping
-            if suffix.isalpha():
-                if len(suffix) == 1:
-                    index = ord(suffix) - ord('a')
-                else:
-                    # 2+ letters; map like base-26 (aa=26, ab=27, ..., ba=52, ...)
-                    index = 0
-                    for ch in suffix:
-                        v = ord(ch) - ord('a')
-                        if v < 0 or v > 25:
-                            return -1
-                        index = index * 26 + (v + 1)
-                    index -= 1  # convert from 1-based to 0-based
-
-                return index if 0 <= index < TEX_PAGES_MAX else -1
-
-            # Fallback: numeric mapping (e.g., "0", "12")
-            if suffix.isdigit():
-                try:
-                    index = int(suffix)
-                except ValueError:
-                    return -1
-                return index if 0 <= index < TEX_PAGES_MAX else -1
-
-            # Unsupported suffix format
-            return -1
 
         faces_updated = 0
         faces_set_invalid = 0
+        faces_unresolved = 0
+        material_pages = {}
 
         for obj in context.scene.objects:
             if obj.type != 'MESH':
                 continue
 
+            object_base = base
+            object_mode = 'LEVEL_TEXTURES'
+            if getattr(obj, 'is_model', False):
+                object_mode, object_base = model_settings.binding(obj, context.scene)
             is_edit = (obj.mode == 'EDIT')
             if is_edit:
                 bm = bmesh.from_edit_mesh(obj.data)
@@ -9839,7 +10073,8 @@ class SetFaceTextureNumber(bpy.types.Operator):
                 bm.from_mesh(obj.data)
 
             texnum_layer = bm.faces.layers.int.get("Texture Number")
-            if not texnum_layer:
+            had_texnum_layer = texnum_layer is not None
+            if not had_texnum_layer:
                 texnum_layer = bm.faces.layers.int.new("Texture Number")
 
             obj_mats = list(obj.material_slots)
@@ -9849,6 +10084,11 @@ class SetFaceTextureNumber(bpy.types.Operator):
                 if is_edit and not face.select:
                     continue
 
+                if object_mode == 'UNSET':
+                    if not had_texnum_layer:
+                        face[texnum_layer] = -1
+                    faces_unresolved += 1
+                    continue
                 tex_num = -1
 
                 # Use the face's assigned material (material_index) to find an Image Texture
@@ -9856,14 +10096,24 @@ class SetFaceTextureNumber(bpy.types.Operator):
                 if 0 <= mat_index < len(obj_mats):
                     mat_slot = obj_mats[mat_index]
                     mat = mat_slot.material if mat_slot else None
-                    if mat and mat.use_nodes and mat.node_tree:
-                        image = None
-                        for node in mat.node_tree.nodes:
-                            if node.type == 'TEX_IMAGE' and node.image:
-                                image = node.image
-                                break
-                        if image:
-                            tex_num = suffix_to_texnum(image.name)
+                    if mat:
+                        cache_key = (mat, object_mode, object_base)
+                        if cache_key not in material_pages:
+                            images = [node.image for node in mat.node_tree.nodes
+                                      if node.type == 'TEX_IMAGE' and node.image] if mat.use_nodes and mat.node_tree else []
+                            page = common.texture_page_from_material(mat, object_base)
+                            if object_mode == 'TEXTURE_NAME':
+                                page = 0 if images else -1
+                            elif object_mode in {'VERTEX_COLOR', 'UNSET'}:
+                                page = -1
+                            material_pages[cache_key] = (page, bool(images))
+                        tex_num, has_images = material_pages[cache_key]
+                        if tex_num < 0 and has_images and object_mode != 'VERTEX_COLOR':
+                            # A naming mismatch must not erase a valid imported page.
+                            if not had_texnum_layer:
+                                face[texnum_layer] = -1
+                            faces_unresolved += 1
+                            continue
 
                 face[texnum_layer] = tex_num
                 if tex_num >= 0:
@@ -9877,10 +10127,16 @@ class SetFaceTextureNumber(bpy.types.Operator):
                 bm.to_mesh(obj.data)
                 bm.free()
 
-        self.report(
-            {'INFO'},
-            f"Updated Texture Number for {faces_updated} faces; {faces_set_invalid} faces set to -1."
-        )
+        result_parts = []
+        if faces_updated:
+            result_parts.append(f"Updated texture numbers on {faces_updated} faces.")
+        if faces_set_invalid:
+            result_parts.append(f"{faces_set_invalid} faces without a texture use -1 (no texture).")
+        if faces_unresolved:
+            result_parts.append(f"Could not identify texture pages for {faces_unresolved} faces. "
+                                "Check Texture Base and texture/material names.")
+        self.report({'WARNING'} if faces_unresolved else {'INFO'},
+                    " ".join(result_parts) or "No faces to update.")
         return {'FINISHED'}
 
 class ClearExtraAssignments(bpy.types.Operator):
@@ -9895,9 +10151,13 @@ class ClearExtraAssignments(bpy.types.Operator):
     )
 
     def invoke(self, context, event):
+        self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
         return context.window_manager.invoke_props_dialog(self)
 
     def execute(self, context):
+        self.texture_base = self.texture_base.strip().lower()
+        if self.texture_base:
+            set_scene_value(context.scene, 'level_texture_base', self.texture_base)
         base = self.texture_base.lower()
         special_names = {
             "_col", "_alpha", "_env", "_rgbmodelcolor",
@@ -9965,36 +10225,16 @@ class SetFaceTextureDropdown(bpy.types.Operator):
         source_mode = ""
         matched = False
 
-        if "is_model" in obj and obj["is_model"]:
-            for i in range(MAX_MODEL_SLOTS):
-                slot_model_name = get_scene_value(scene, f"m_model_name_{i}", "")
-                if not slot_model_name:
-                    continue
-
-                if clean_model_base_name(slot_model_name) in clean_model_base_name(obj.name):
-                    source_mode = get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-                    texture_path = get_scene_value(scene, f"m_texture_path_{i}", "")
-
-                    if source_mode == "TEXTURE_NAME":
-                        base_name_for_texture = os.path.splitext(os.path.basename(texture_path))[0].lower()
-                    elif source_mode == "LEVEL_TEXTURES":
-                        base_name_for_texture = os.path.basename(texture_path.rstrip("/\\")).lower()
-
-                    matched = True
-                    break
+        if getattr(obj, 'is_model', False):
+            source_mode, base_name_for_texture = model_settings.binding(obj, scene)
+            matched = True
 
         is_car_part = helper._is_car_part(obj)
         car_material = ensure_material_for_image(get_scene_value(scene, "selected_car_texture", "car.bmp")) if is_car_part else None
 
         if not matched and not is_car_part:
-            if obj.get("is_instance") and "fin_texture_base" in obj:
-                base_name_for_texture = obj["fin_texture_base"]
-            else:
-                base_prop = get_scene_value(scene, "level_texture_base", "")
-                if base_prop:
-                    base_name_for_texture = os.path.splitext(base_prop.strip().lower())[0]
-                else:
-                    base_name_for_texture = clean_model_base_name(obj.name)
+            from .common import object_texture_base
+            base_name_for_texture = object_texture_base(obj, scene) or clean_model_base_name(obj.name, truncate=False)
             source_mode = "LEVEL_TEXTURES"
 
         if not matched and is_car_part:
@@ -10149,8 +10389,9 @@ class SetFaceTextureDropdown(bpy.types.Operator):
         # Use loose material lookup instead of direct get
         mat = self.find_material_loose(material_name)
         if not mat:
-            bpy.ops.scene.prompt_texture_base('INVOKE_DEFAULT')
-            self.report({'WARNING'}, f"Material '{material_name}' not found. Prompting for level texture base.")
+            if not guessed_base:
+                bpy.ops.scene.prompt_texture_base('INVOKE_DEFAULT')
+            self.report({'WARNING'}, f"Material '{material_name}' not found. Check textures and the track name in Texture / Material Tools.")
             return {'FINISHED'}
 
         bpy.ops.object.assign_materials()
@@ -10159,6 +10400,8 @@ class SetFaceTextureDropdown(bpy.types.Operator):
 class SetLevelTexturePrefix(bpy.types.Operator):
     bl_idname = "scene.prompt_texture_base"
     bl_label = "Enter Texture Base Name"
+    bl_options = {'REGISTER', 'UNDO'}
+    reset: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
 
     texture_base: bpy.props.StringProperty(
         name="Texture Base",
@@ -10173,6 +10416,7 @@ class SetLevelTexturePrefix(bpy.types.Operator):
     )
 
     def invoke(self, context, event):
+        self.texture_base = get_scene_value(context.scene, 'level_texture_base', '')
         return context.window_manager.invoke_props_dialog(self)
 
     def draw(self, context):
@@ -10182,6 +10426,13 @@ class SetLevelTexturePrefix(bpy.types.Operator):
             layout.prop(self, "texture_base")
 
     def execute(self, context):
+        if self.reset:
+            set_scene_value(context.scene, 'level_texture_base', '')
+            self.report({'INFO'}, 'Shared track / texture base reset.')
+            return {'FINISHED'}
+        self.texture_base = self.texture_base.strip().lower()
+        if self.texture_base:
+            set_scene_value(context.scene, 'level_texture_base', self.texture_base)
         if self.use_car_texture:
             set_scene_value(context.scene, "level_texture_base", "car")
             self.report({'INFO'}, "Set level texture base to: car")
@@ -10234,85 +10485,83 @@ class ButtonHullGenerate(bpy.types.Operator):
 
 class MarkAsModel(bpy.types.Operator):
     bl_idname = "object.mark_as_model"
-    bl_label = "Mark as .m Model"
-    bl_description = "Marks this object as a .m model and sets texture slot info"
+    bl_label = "Model Settings"
+    bl_description = "Store model filename and texture settings on this object"
     bl_options = {'REGISTER', 'UNDO'}
+    model_name: bpy.props.StringProperty(name="Model Filename")
+    texture_source: bpy.props.EnumProperty(name="Texture Source", items=model_settings.MODES[1:], default='LEVEL_TEXTURES')
+    source_name: bpy.props.StringProperty(name="Texture Base / File")
+    texture_folder: bpy.props.StringProperty(name="Texture Folder", subtype='DIR_PATH')
+    object_name: bpy.props.StringProperty(options={'HIDDEN'})
+    resume_filepath: bpy.props.StringProperty(options={'HIDDEN'})
+    remove: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
 
-    model_name: bpy.props.StringProperty(
-        name="Model Name",
-        description="Internal name to register this model as (max 8 characters)",
-        default=""
-    )
-
-    texture_source: bpy.props.EnumProperty(
-        name="Texture Source",
-        items=[
-            ('LEVEL_TEXTURES', "Level Textures", "Uses suffix-based level textures like toy2a.bmp"),
-            ('TEXTURE_NAME', "Texture Name", "Uses exact texture like fxpage1.bmp or car.bmp")
-        ],
-        default='LEVEL_TEXTURES'
-    )
-
-    source_name: bpy.props.StringProperty(
-        name="Source Name",
-        description="Level base name (e.g. 'toy2') or texture filename (e.g. 'car.bmp')",
-        default=""
-    )
+    def target(self, context):
+        return bpy.data.objects.get(self.object_name) if self.object_name else context.active_object
 
     def invoke(self, context, event):
-        obj = context.active_object
-        if not obj:
+        obj = self.target(context)
+        if obj is None or obj.type != 'MESH':
             return {'CANCELLED'}
-
-        if getattr(obj, "is_model", False):
+        self.object_name = obj.name
+        if self.remove:
             return self.execute(context)
-
-        self.model_name = obj.name.split('.')[0].lower()
-        return context.window_manager.invoke_props_dialog(self)
+        self.model_name = model_settings.filename(obj)
+        try:
+            config = model_settings.resolve(obj, context.scene)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            config = None
+        if config:
+            self.texture_source = config['mode']
+            self.source_name = config['file'] if config['mode'] == 'TEXTURE_NAME' else model_settings.texture_base(config, context.scene)
+            self.texture_folder = config['folder']
+        else:
+            self.source_name = get_scene_value(context.scene, 'level_texture_base', '')
+        return context.window_manager.invoke_props_dialog(self, width=450)
 
     def draw(self, context):
-        layout = self.layout
-        layout.prop(self, "model_name")
-        layout.prop(self, "texture_source")
-        layout.prop(self, "source_name")
+        self.layout.prop(self, 'model_name')
+        self.layout.prop(self, 'texture_source')
+        if self.texture_source == 'LEVEL_TEXTURES':
+            self.layout.prop(self, 'source_name', text='Track / Texture Base')
+            self.layout.prop(self, 'texture_folder')
+        elif self.texture_source == 'TEXTURE_NAME':
+            self.layout.prop(self, 'source_name', text='Texture File')
 
     def execute(self, context):
-        obj = context.active_object
-        scene = context.scene
-        # Store full logical name in the editor
-        base_name = clean_model_base_name(self.model_name.strip().lower(), truncate=False)
-
-        if not base_name:
-            self.report({'ERROR'}, "Model name cannot be empty")
+        obj = self.target(context)
+        if obj is None or obj.type != 'MESH':
+            self.report({'ERROR'}, 'Select a mesh object.')
             return {'CANCELLED'}
-
-        # Unmark if already marked
-        if getattr(obj, "is_model", False):
+        if self.remove:
             obj.is_model = False
-            for i in range(MAX_MODEL_SLOTS):
-                if clean_model_base_name(get_scene_value(scene, f"m_model_name_{i}", "").lower()) == base_name:
-                    set_scene_value(scene, f"m_model_name_{i}", "")
-                    set_scene_value(scene, f"m_texture_mode_{i}", "")
-                    set_scene_value(scene, f"m_texture_path_{i}", "")
-                    self.report({'INFO'}, f"Unmarked {obj.name} and cleared texture slot {i}")
-                    return {'FINISHED'}
-
-        # Mark as model
+            self.report({'INFO'}, 'Unmarked model; its saved settings are retained.')
+            return {'FINISHED'}
+        name = model_settings.identity(self.model_name or model_settings.filename(obj))
+        if not name or any(c in name for c in '<>:"/\\|?*'):
+            self.report({'ERROR'}, 'Enter a plain model filename.')
+            return {'CANCELLED'}
+        source = self.source_name.strip()
+        track = get_scene_value(context.scene, 'level_texture_base', '')
+        if self.texture_source == 'LEVEL_TEXTURES':
+            source = source.lower() or track
+            if not source:
+                self.report({'ERROR'}, 'Enter the Track / Texture Base.')
+                return {'CANCELLED'}
+            if not track:
+                set_scene_value(context.scene, 'level_texture_base', source)
+                track = source
+        elif self.texture_source == 'TEXTURE_NAME' and not source:
+            self.report({'ERROR'}, 'Enter the texture filename.')
+            return {'CANCELLED'}
+        model_settings.store(obj, dict(mode=self.texture_source, folder=self.texture_folder,
+            prefix=source if self.texture_source == 'LEVEL_TEXTURES' and source != track else '',
+            file=source if self.texture_source == 'TEXTURE_NAME' else ''), name + '.m')
         obj.is_model = True
+        if self.resume_filepath:
+            context.view_layer.objects.active = obj
+            return exec_export(self.resume_filepath, 'M', context)
+        self.report({'INFO'}, f"Saved model settings for {obj.name}.")
+        return {'FINISHED'}
 
-        cleaned_source = self.source_name.strip().lower()
-        if self.texture_source == 'TEXTURE_NAME':
-            texture_path = f"{os.path.splitext(cleaned_source)[0]}.bmp"
-        else:  # LEVEL_TEXTURES
-            texture_path = os.path.splitext(cleaned_source)[0]  # remove .bmp if present
-
-        for i in range(MAX_MODEL_SLOTS):
-            if not get_scene_value(scene, f"m_model_name_{i}", ""):
-                set_scene_value(scene, f"m_model_name_{i}", base_name)
-                set_scene_value(scene, f"m_texture_mode_{i}", self.texture_source)
-                set_scene_value(scene, f"m_texture_path_{i}", texture_path)
-                self.report({'INFO'}, f"Marked {obj.name} as '{base_name}' in slot {i}")
-                return {'FINISHED'}
-
-        self.report({'WARNING'}, "No free texture slots available.")
-        return {'CANCELLED'}

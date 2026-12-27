@@ -89,15 +89,11 @@ def import_hull(filepath, scene):
             print(f"Object '{ob.name}' is already in the scene collection.")
 
     for sphere in hull.interior.spheres:
-        create_sphere(scene, sphere.center, sphere.radius, "Hull_Sphere")
+        create_sphere(scene, to_blender_coord(sphere.center), to_blender_scale(sphere.radius))
 
 
-def create_sphere(scene, center, radius, filename):
-    # Convert center and radius to Blender scale
-    center = to_blender_coord(center)
-    print("Imported radius (raw):", radius)
-    radius = to_blender_scale(radius)
-
+def create_sphere(scene, center, radius):
+    """Create a hull sphere using Blender world coordinates and units."""
     mname = "RVSphere"
     me = bpy.data.meshes.new(f"{mname}_{radius:.3f}")
     bm = bmesh.new()
@@ -116,11 +112,7 @@ def create_sphere(scene, center, radius, filename):
     ob.scale = (1, 1, 1)  # Avoid double-scaling by setting uniform scale
     ob.is_hull_sphere = True
     ob["is_hull_sphere"] = True
-    # Check if the object is already in the scene collection 
-    if ob.name not in bpy.context.scene.collection.objects: 
-        bpy.context.scene.collection.objects.link(ob) 
-    else: 
-        print(f"Object '{ob.name}' is already in the scene collection.")
+    scene.collection.objects.link(ob)
     return ob
 
 

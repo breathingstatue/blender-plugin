@@ -8,7 +8,8 @@ Visibox file contains IDs of either Camera or Cubes (Visiboxes).
 
 import struct
 from mathutils import Vector
-from .common import SCALE  # <-- add this
+from .common import SCALE
+from .makeitgood import setting
 
 
 def export_file(filepath, scene):
@@ -21,8 +22,8 @@ def export_file(filepath, scene):
         f.write(struct.pack("<I", len(visiboxes)))
 
         for obj in visiboxes:
-            typ = int(obj.get("visibox_type", "1"))
-            id_ = int(obj.get("visibox_id", 0))
+            typ = int(setting(obj, "visibox_type", "1"))
+            id_ = int(setting(obj, "visibox_id"))
 
             if not obj.data or not hasattr(obj.data, "vertices"):
                 continue  # skip if not a mesh
@@ -61,5 +62,5 @@ def export_file(filepath, scene):
             coords = [xlo, xhi, ylo, yhi, zlo, zhi]
 
             # Write data
-            f.write(struct.pack("<BBH", typ, id_, 0x5667))
+            f.write(struct.pack("<BbH", typ, id_, 0x5667))
             f.write(struct.pack("<6f", *coords))

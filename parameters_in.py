@@ -1,4 +1,4 @@
-﻿"""
+"""
 Name:    parameters_in
 Purpose: Import cars directly via parameters.txt.
 
@@ -12,6 +12,7 @@ import bpy
 import bmesh
 import importlib
 import math
+import json
 from math import radians
 from mathutils import Vector, Quaternion, Matrix, Euler
 from . import common
@@ -45,35 +46,48 @@ def import_file(filepath, scene):
     if not get_scene_value(scene, "level_texture_base", "").strip():
         set_scene_value(scene, "level_texture_base", "car")
 
-    # Import the car and its parts
-    import_car(PARAMETERS[filepath], filepath, scene)
-
-    PARAMETERS.pop(filepath)
+    # Keep source values with the car, including fields the importer does not
+    # interpret, so whole-car export can preserve handling and custom settings.
+    try:
+        objects = import_car(PARAMETERS[filepath], filepath, scene)
+        body = next((obj for obj in objects if obj.get('rv_car_role') == 'body'), None)
+        if body is not None:
+            body['rv_parameters_text'] = carinfo.read_parameter_text(filepath)
+            body['rv_parameters_source'] = os.path.abspath(filepath)
+            for obj in (body, *body.children):
+                obj['rv_import_scale'] = list(obj.scale)
+                obj['rv_import_location'] = list(obj.location)
+                role = obj.get('rv_car_role', '')
+                if role.startswith(('spring', 'axle', 'pin')):
+                    values = PARAMETERS[filepath].get(role[:-1], {}).get(int(role[-1]), {})
+                    obj['rv_part_parameters'] = json.dumps(values)
+    finally:
+        PARAMETERS.pop(filepath, None)
 
 def import_car(params, filepath, scene):
     folder = os.sep.join(filepath.split(os.sep)[:-1])
     imported_objects = []
 
     if 'wheel' in params:
-        wheel0loc = to_blender_coord(params["wheel"][0]["offset1"])
-        wheel1loc = to_blender_coord(params["wheel"][1]["offset1"])
-        wheel2loc = to_blender_coord(params["wheel"][2]["offset1"])
-        wheel3loc = to_blender_coord(params["wheel"][3]["offset1"])
+        wheel0loc = to_blender_coord(params["wheel"].get(0, {}).get("offset1", (0.0, 0.0, 0.0)))
+        wheel1loc = to_blender_coord(params["wheel"].get(1, {}).get("offset1", (0.0, 0.0, 0.0)))
+        wheel2loc = to_blender_coord(params["wheel"].get(2, {}).get("offset1", (0.0, 0.0, 0.0)))
+        wheel3loc = to_blender_coord(params["wheel"].get(3, {}).get("offset1", (0.0, 0.0, 0.0)))
     else:
         wheel0loc = wheel1loc = wheel2loc = wheel3loc = (0, 0, 0)
         print("Warning: 'wheel' data missing in parameters.txt. Skipping wheel imports.")
 
     spring_lengths = []
     if 'spring' in params:
-        spring0loc = to_blender_coord(params["spring"][0]["offset"])
-        spring1loc = to_blender_coord(params["spring"][1]["offset"])
-        spring2loc = to_blender_coord(params["spring"][2]["offset"])
-        spring3loc = to_blender_coord(params["spring"][3]["offset"])
+        spring0loc = to_blender_coord(params["spring"].get(0, {}).get("offset", (0.0, 0.0, 0.0)))
+        spring1loc = to_blender_coord(params["spring"].get(1, {}).get("offset", (0.0, 0.0, 0.0)))
+        spring2loc = to_blender_coord(params["spring"].get(2, {}).get("offset", (0.0, 0.0, 0.0)))
+        spring3loc = to_blender_coord(params["spring"].get(3, {}).get("offset", (0.0, 0.0, 0.0)))
         spring_lengths = [
-            to_blender_scale(params["spring"][0]["length"]),
-            to_blender_scale(params["spring"][1]["length"]),
-            to_blender_scale(params["spring"][2]["length"]),
-            to_blender_scale(params["spring"][3]["length"])
+            to_blender_scale(params["spring"].get(0, {}).get("length", 0.0)),
+            to_blender_scale(params["spring"].get(1, {}).get("length", 0.0)),
+            to_blender_scale(params["spring"].get(2, {}).get("length", 0.0)),
+            to_blender_scale(params["spring"].get(3, {}).get("length", 0.0))
         ]
     else:
         spring0loc = spring1loc = spring2loc = spring3loc = (0, 0, 0)
@@ -82,15 +96,15 @@ def import_car(params, filepath, scene):
 
     axle_lengths = []
     if 'axle' in params:
-        axle0loc = to_blender_coord(params["axle"][0]["offset"])
-        axle1loc = to_blender_coord(params["axle"][1]["offset"])
-        axle2loc = to_blender_coord(params["axle"][2]["offset"])
-        axle3loc = to_blender_coord(params["axle"][3]["offset"])
+        axle0loc = to_blender_coord(params["axle"].get(0, {}).get("offset", (0.0, 0.0, 0.0)))
+        axle1loc = to_blender_coord(params["axle"].get(1, {}).get("offset", (0.0, 0.0, 0.0)))
+        axle2loc = to_blender_coord(params["axle"].get(2, {}).get("offset", (0.0, 0.0, 0.0)))
+        axle3loc = to_blender_coord(params["axle"].get(3, {}).get("offset", (0.0, 0.0, 0.0)))
         axle_lengths = [
-            to_blender_scale(params["axle"][0]["length"]),
-            to_blender_scale(params["axle"][1]["length"]),
-            to_blender_scale(params["axle"][2]["length"]),
-            to_blender_scale(params["axle"][3]["length"])
+            to_blender_scale(params["axle"].get(0, {}).get("length", 0.0)),
+            to_blender_scale(params["axle"].get(1, {}).get("length", 0.0)),
+            to_blender_scale(params["axle"].get(2, {}).get("length", 0.0)),
+            to_blender_scale(params["axle"].get(3, {}).get("length", 0.0))
         ]
     else:
         axle0loc = axle1loc = axle2loc = axle3loc = (0, 0, 0)
@@ -99,15 +113,15 @@ def import_car(params, filepath, scene):
 
     pin_lengths = []
     if 'pin' in params:
-        pin0loc = to_blender_coord(params["pin"][0]["offset"]) if params["pin"][0]["offset"] != (0.0, 0.0, 0.0) else spring0loc
-        pin1loc = to_blender_coord(params["pin"][1]["offset"]) if params["pin"][1]["offset"] != (0.0, 0.0, 0.0) else spring1loc
-        pin2loc = to_blender_coord(params["pin"][2]["offset"]) if params["pin"][2]["offset"] != (0.0, 0.0, 0.0) else spring2loc
-        pin3loc = to_blender_coord(params["pin"][3]["offset"]) if params["pin"][3]["offset"] != (0.0, 0.0, 0.0) else spring3loc
+        pin0loc = to_blender_coord(params["pin"].get(0, {}).get("offset", (0.0, 0.0, 0.0))) if params["pin"].get(0, {}).get("offset", (0.0, 0.0, 0.0)) != (0.0, 0.0, 0.0) else spring0loc
+        pin1loc = to_blender_coord(params["pin"].get(1, {}).get("offset", (0.0, 0.0, 0.0))) if params["pin"].get(1, {}).get("offset", (0.0, 0.0, 0.0)) != (0.0, 0.0, 0.0) else spring1loc
+        pin2loc = to_blender_coord(params["pin"].get(2, {}).get("offset", (0.0, 0.0, 0.0))) if params["pin"].get(2, {}).get("offset", (0.0, 0.0, 0.0)) != (0.0, 0.0, 0.0) else spring2loc
+        pin3loc = to_blender_coord(params["pin"].get(3, {}).get("offset", (0.0, 0.0, 0.0))) if params["pin"].get(3, {}).get("offset", (0.0, 0.0, 0.0)) != (0.0, 0.0, 0.0) else spring3loc
         pin_lengths = [
-            (params["pin"][0]["length"]),
-            (params["pin"][1]["length"]),
-            (params["pin"][2]["length"]),
-            (params["pin"][3]["length"])
+            (params["pin"].get(0, {}).get("length", 0.0)),
+            (params["pin"].get(1, {}).get("length", 0.0)),
+            (params["pin"].get(2, {}).get("length", 0.0)),
+            (params["pin"].get(3, {}).get("length", 0.0))
         ]
     else:
         pin0loc = pin1loc = pin2loc = pin3loc = (0, 0, 0)
@@ -125,16 +139,7 @@ def import_car(params, filepath, scene):
     spring_locations = [spring0loc, spring1loc, spring2loc, spring3loc]
     pin_locations = [pin0loc, pin1loc, pin2loc, pin3loc]
 
-    def get_single_file_with_keyword(keyword):
-        files = [f for f in os.listdir(folder) if keyword in f.lower() and f.lower().endswith('.prm')]
-        return files[0] if len(files) == 1 else None
-
     def get_path(model_num, keyword):
-        model_path = get_single_file_with_keyword(keyword)
-        if model_path:
-            print(f"Found model path with keyword '{keyword}': {model_path}")
-            return os.path.join(folder, model_path)
-
         if model_num >= 0:
             model_file = params['model'][model_num]
             if model_file is None:
@@ -142,7 +147,7 @@ def import_car(params, filepath, scene):
                 return None
             print(f"Model file before split: {model_file}")
 
-            model_path = os.path.join(folder, model_file.split(os.sep)[-1])
+            model_path = os.path.join(folder, model_file.replace('\\', '/').rsplit('/', 1)[-1])
             if os.path.exists(model_path):
                 print(f"Found model path: {model_path}")
                 return model_path
@@ -173,7 +178,12 @@ def import_car(params, filepath, scene):
             bpy.context.scene.collection.objects.link(obj)
         else:
             print(f"Object '{obj.name}' is already in the scene collection.")
-        obj.name = name
+        obj["rv_car_role"] = name
+        if path:
+            obj["rv_source_filename"] = os.path.basename(path)
+            obj.name = os.path.splitext(os.path.basename(path))[0]
+        else:
+            obj.name = name
         return obj
 
     # Body
@@ -183,12 +193,11 @@ def import_car(params, filepath, scene):
             body_obj = import_or_placeholder(
                 body_path,
                 "body",
-                to_blender_coord(params["body"]["offset"]),
+                to_blender_coord(params["body"].get("offset", (0.0, 0.0, 0.0))),
                 mark_as_car_part=True,
             )
-            body_obj.name = "body"
             imported_objects.append(body_obj)
-            print(f"Imported body at {params['body']['offset']}")
+            print(f"Imported body at {params['body'].get('offset', (0.0, 0.0, 0.0))}")
 
         else:
             print("Warning: Missing data or path for the car body. Skipping body import.")
@@ -307,7 +316,10 @@ def import_car(params, filepath, scene):
                     pin.matrix_world = pin.matrix_basis
 
                     # Get the length parameter and interpret the scale factor
-                    length_param = params['pin'][i]['length']
+                    length_param = params['pin'][i].get('length')
+                    if length_param is None:
+                        print(f"Pin {i} Length is unknown; keeping its authored scale.")
+                        continue
                     print(f"Length parameter for pin {pin_names[i]}: {length_param}")
 
                     if length_param == 0.0:
@@ -416,6 +428,7 @@ def import_car(params, filepath, scene):
             aerial.location = aerial_loc
             aerial.empty_display_type = 'PLAIN_AXES'
             aerial.empty_display_size = 0.1
+            aerial["rv_car_role"] = "aerial"
             aerial.parent = body_obj
             imported_objects.append(aerial)
             print(f"Imported aerial at {aerial_loc}")
@@ -490,6 +503,9 @@ def align_to_axis(obj, target_axis='Z'):
         print(f"Rotated {obj.name} around {rotation_axis.upper()} by {angle} degrees to align {principal_axis.upper()} with {target_axis.upper()}")
 
 def adjust_object_length(obj, target_length_blender, length_axis='Z'):
+    if abs(target_length_blender) < 1e-8:
+        print(f"Length is unknown or zero for {obj.name}; keeping its authored scale.")
+        return
     bpy.context.view_layer.update()
     bbox = [obj.matrix_world @ Vector(corner) for corner in obj.bound_box]
 
@@ -501,6 +517,9 @@ def adjust_object_length(obj, target_length_blender, length_axis='Z'):
         original_length_blender = max(v.x for v in bbox) - min(v.x for v in bbox)
 
     print(f"Original length of {obj.name} along {length_axis}: {original_length_blender} Blender units")
+    if abs(original_length_blender) < 1e-8:
+        print(f"Cannot scale zero-length geometry: {obj.name}")
+        return
 
     # For other objects, use the percentage logic
     base_value = 20.0

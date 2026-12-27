@@ -40,19 +40,8 @@ def intersect(d1, n1, d2, n2, d3, n3):
             ) / det
 
 
-def import_file(filepath, scene):
-    with open(filepath, 'rb') as file:
-        filename = os.path.basename(filepath)
-        ncp = NCP(file)
-        print("Imported NCP file.")
-
-    me = bpy.data.meshes.new(name=filename)
-    bm = bmesh.new()
-    materials_dict = {}
-
-    material_layer = bm.faces.layers.int.new("Material")
-    type_layer = bm.faces.layers.int.new("NCPType")
-
+def collision_faces(ncp):
+    """Yield the same wound collision polygons for import and route planning."""
     for poly in ncp.polyhedra:
         ds = [-to_blender_scale(p.distance) for p in poly.planes]
         ns = [RVVector(data=to_blender_axis(p.normal)) for p in poly.planes]
@@ -78,7 +67,24 @@ def import_file(filepath, scene):
             print('Skipping polyhedron (no intersection).')
             continue
 
-        bmverts = [bm.verts.new(v) for v in verts if v]
+        yield poly, verts, face_indices
+
+
+def import_file(filepath, scene):
+    with open(filepath, 'rb') as file:
+        filename = os.path.basename(filepath)
+        ncp = NCP(file)
+        print("Imported NCP file.")
+
+    me = bpy.data.meshes.new(name=filename)
+    bm = bmesh.new()
+    materials_dict = {}
+
+    material_layer = bm.faces.layers.int.new("Material")
+    type_layer = bm.faces.layers.int.new("NCPType")
+
+    for poly, verts, face_indices in collision_faces(ncp):
+        bmverts = [bm.verts.new(v) for v in verts]
 
         try:
             new_face = bm.faces.new([bmverts[i] for i in face_indices])

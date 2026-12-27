@@ -170,59 +170,58 @@ def update_face_env(self, context):
             obj.data.update()
     
 def update_envmapping(self, context):
+    # Face properties operate on the live edit BMesh. The old implementation
+    # accidentally placed all setup inside its Object Mode branch.
+    from .material_designer import ensure_colour
+
     obj = context.object
-    if obj is None or obj.type != 'MESH':
+    if obj is None or obj.type != 'MESH' or obj.data != self:
         return
+    bm = _safe_bm_from_edit_mesh(obj)
+    if bm is None or not self.face_envmapping:
+        return
+    ensure_colour(bm, 'Env', (1, 1, 1, 1))
+    strength = bm.faces.layers.float.get('EnvAlpha')
+    if strength is None:
+        strength = bm.faces.layers.float.new('EnvAlpha')
+        for face in bm.faces:
+            face[strength] = 1.0
 
-    is_edit_mode = obj.mode == 'EDIT'
+    # Keep export texture pages when replacing a textured preview material.
+    if bm.faces.layers.int.get('Texture Number') is None:
+        from .common import texture_to_int
+        from .car_parts import is_car_part
+        pages = bm.faces.layers.int.new('Texture Number')
+        for face in bm.faces:
+            face[pages] = -1
+            if face.material_index < len(self.materials):
+                old = self.materials[face.material_index]
+                if old and old.use_nodes:
+                    image = next((n.image for n in old.node_tree.nodes
+                                  if n.type == 'TEX_IMAGE' and n.image), None)
+                    if image:
+                        face[pages] = 0 if is_car_part(obj) else texture_to_int(image.name)
 
-    if is_edit_mode:
-        try:
-            bm = bmesh.from_edit_mesh(obj.data)
-        except Exception:
-            return
-    else:
-        bm = bmesh.new()
-        bm.from_mesh(obj.data)
-
-        # Find or create the _Env material
-        base_name, suffix = get_base_name_for_layers(obj)
-        prefixed_mat_name = f"{base_name}_Env"
-        generic_mat_name = "_Env"
-        material = bpy.data.materials.get(prefixed_mat_name) or bpy.data.materials.get(generic_mat_name)
-
-        if not material:
-            material = bpy.data.materials.new(name=generic_mat_name)
-            material.use_nodes = True
-            nodes = material.node_tree.nodes
-            links = material.node_tree.links
-
-            material_output = nodes.get('Material Output') or nodes.new(type='ShaderNodeOutputMaterial')
-            attr_node = nodes.new(type='ShaderNodeAttribute')
-            attr_node.attribute_name = "Env"
-
-            principled_bsdf = nodes.new(type='ShaderNodeBsdfPrincipled')
-            links.new(attr_node.outputs['Color'], principled_bsdf.inputs['Base Color'])
-            links.new(principled_bsdf.outputs['BSDF'], material_output.inputs['Surface'])
-
-        # Ensure the material is added to the object if not already present
-        if material.name not in obj.data.materials:
-            obj.data.materials.append(material)
-
-        # Assign the material to selected faces and set the Type layer
-        mat_index = obj.data.materials.find(material.name)
-        type_layer = bm.faces.layers.int.get("Type") or bm.faces.layers.int.new("Type")
-
-        if is_edit_mode:
-            bmesh.update_edit_mesh(obj.data)
-        else:
-            bm.to_mesh(obj.data)
-            bm.free()
-
-        obj.data.update()
-
-        # Force update the viewport
-        bpy.context.view_layer.update()
+    base_name, _ = get_base_name_for_layers(obj)
+    material = bpy.data.materials.get(f'{base_name}_Env') or bpy.data.materials.get('_Env')
+    if material is None:
+        material = bpy.data.materials.new('_Env')
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        attr = nodes.new('ShaderNodeAttribute')
+        attr.attribute_name = 'Env'
+        material.node_tree.links.new(attr.outputs['Color'], nodes.get('Principled BSDF').inputs['Base Color'])
+    if not self.materials:
+        # Otherwise slot zero would also show Env on every unselected face.
+        default = bpy.data.materials.get('Re-Volt Default') or bpy.data.materials.new('Re-Volt Default')
+        self.materials.append(default)
+    if material.name not in self.materials:
+        self.materials.append(material)
+    index = self.materials.find(material.name)
+    for face in bm.faces:
+        if face.select:
+            face.material_index = index
+    bmesh.update_edit_mesh(self, destructive=False)
 
 def update_no_envmapping(self, context):
     obj = context.object
@@ -688,6 +687,12 @@ def select_ncp_material(self, context):
     bmesh.update_edit_mesh(edit_object.data, destructive=False)
         
 def get_base_name_for_layers(obj):
+    if obj.get('rv_material_base'):
+        return obj['rv_material_base'], ''
+    # Attribute materials retain the PRM filename used when the mesh was read.
+    source = obj.get("rv_source_filename")
+    if source:
+        return source, ""
     name_parts = obj.name.split('.')
     base_name = name_parts[0]
     suffix = ""

@@ -11,6 +11,7 @@ import bpy
 import mathutils
 from .common import to_revolt_coord, to_revolt_scale, to_or_matrix
 from .rvstruct import Triggers
+from .makeitgood import box_transform
 
 def export_file(filepath, scene):
     triggers = Triggers()
@@ -30,7 +31,7 @@ def export_file(filepath, scene):
         flag_high = obj.get("flag_high", 0)
         
         # Convert object transforms to Re-Volt format
-        location, rotation_matrix, scale = transforms_to_revolt(obj.location, obj.rotation_euler, obj.scale)
+        location, rotation_matrix, scale = transforms_to_revolt(*box_transform(obj))
         
         # Append the trigger to the Triggers object
         triggers.append(id=obj.name, pos=location, rotation_matrix=rotation_matrix, size=scale, 

@@ -15,6 +15,7 @@ from math import radians
 from mathutils import Vector, Matrix, Euler
 import numpy as np
 from . import common
+from .car_parts import MODEL_ROLES, find_body, find_part, model_filename, model_slot
 from .common import to_revolt_coord, to_revolt_scale, to_revolt_camber
 from .layers import get_average_vcol2
 
@@ -32,43 +33,16 @@ def append_model_info(params, car_name):
     params += f";====================\n"
     params += f" Model Filenames\n"
     params += f";====================\n\n"
-    params += f"MODEL\t0\t\"cars\\{car_name}\\body.prm\"\n"
-    params += f"MODEL\t1\t\"cars\\{car_name}\\wheelfl.prm\"\n"
-    params += f"MODEL\t2\t\"cars\\{car_name}\\wheelfr.prm\"\n"
-    params += f"MODEL\t3\t\"cars\\{car_name}\\wheelbl.prm\"\n"
-    params += f"MODEL\t4\t\"cars\\{car_name}\\wheelbr.prm\"\n"
-
-    # Check and add spring model
-    if any(obj.name.startswith("spring") for obj in bpy.data.objects):
-        params += f"MODEL\t5\t\"cars\\{car_name}\\spring.prm\"\n"
-    else:
-        params += f"MODEL\t5\t\"NONE\"\n"
-
-    # Default to "NONE" for models 6 to 8 unless a pin or spinner is found
-    for i in range(6, 8):
-        params += f"MODEL\t{i}\t\"NONE\"\n"
-
-    # Check and add axle model
-    if any(obj.name.startswith("axle") for obj in bpy.data.objects):
-        params += f"MODEL\t9\t\"cars\\{car_name}\\axle.prm\"\n"
-    else:
-        params += f"MODEL\t9\t\"NONE\"\n"
-
-    # Default to "NONE" for models 10 to 12
-    for i in range(10, 12):
-        params += f"MODEL\t{i}\t\"NONE\"\n"
-
-    # Check and add pin or spinner model
-    pin_or_spinner_obj = next((obj for obj in bpy.data.objects if obj.name.startswith(("pin", "spinner"))), None)
-    if pin_or_spinner_obj:
-        model_name = "pin.prm" if pin_or_spinner_obj.name.startswith("pin") else "spinner.prm"
-        params += f"MODEL\t13\t\"cars\\{car_name}\\{model_name}\"\n"
-    else:
-        params += f"MODEL\t13\t\"NONE\"\n"
-
-    # Default to "NONE" for models 14 to 16
-    for i in range(14, 16):
-        params += f"MODEL\t{i}\t\"NONE\"\n"
+    body = find_body()
+    roles = (*MODEL_ROLES, 'spinner')
+    for role in roles:
+        obj = body if role == 'body' else (find_part(role, body) if body else None)
+        filename = model_filename(obj) if obj is not None else None
+        # Retain traditional names for missing mandatory parts in a new car.
+        if filename is None and role in MODEL_ROLES[:5]:
+            filename = role + '.prm'
+        path = f"cars\\{car_name}\\{filename}" if filename else "NONE"
+        params += f'MODEL\t{model_slot(role)}\t"{path}"\n'
 
     # Append models 17 and 18
     params += f"MODEL\t17\t\"cars\\misc\\Aerial.m\"\n"
@@ -189,7 +163,7 @@ SPRINGS -----------------------------------------------------------------------
 """
 
 def compare_and_adjust_spring_lengths(imported_object):
-    body = bpy.data.objects.get("body")
+    body = find_body()
     if not body:
         print("Body object not found in the scene.")
         return
@@ -261,8 +235,9 @@ def append_spring_info(params, body, processed):
             continue
 
         # Use the stored measured length if available
-        spring_length_revolt = spring_obj.get("measured_length", 20.000000)
-        print(f"Using measured length for {spring_key}: {spring_length_revolt:.6f}")
+        from .car_export import known_length
+        spring_length_revolt = known_length(spring_obj, spring_key)
+        print(f"Using measured length for {spring_key}: {spring_length_revolt}")
 
         # Converting the location to Re-Volt coordinates
         spring_position_revolt = to_revolt_coord(spring_obj.location)
@@ -270,9 +245,10 @@ def append_spring_info(params, body, processed):
 
         # Build output string
         params += f"\nSPRING {i} {{\t; Start Spring\n"
-        params += f"ModelNum\t5\n"
+        params += f"ModelNum\t{model_slot(spring_key)}\n"
         params += f"Offset\t\t{x:.6f} {y:.6f} {z:.6f}\n"
-        params += f"Length\t\t{spring_length_revolt:.6f}\n"
+        params += (f"Length\t\t{spring_length_revolt:.6f}\n" if spring_length_revolt is not None
+                   else "; TODO: Length (measure using Copy Spring Params)\n")
         params += f"}}\t\t; End Spring\n"
         processed.add(spring_obj.name)
 
@@ -303,18 +279,6 @@ def align_spring_to_upwards(spring_obj):
     # Update the scene to apply changes
     bpy.context.view_layer.update()
 
-def get_objects_by_exact_names(names, parent_object=None):
-    """
-    Retrieves objects by their exact names, optionally filtering by parent object.
-    """
-    objects = {}
-    for name_tuple in names:
-        for name in name_tuple:
-            obj = bpy.data.objects.get(name)
-            if obj and (parent_object is None or obj.parent == parent_object):
-                objects[name_tuple[0]] = obj
-                break
-    return objects
 
 def remove_imported_springs(objects):
     """
@@ -328,7 +292,7 @@ PINS -----------------------------------------------------------------------
 """
 
 def compare_and_adjust_pin_lengths(imported_object):
-    body = bpy.data.objects.get("body")
+    body = find_body()
     if not body:
         print("Body object not found in the scene.")
         return
@@ -448,14 +412,16 @@ def append_pin_info(params, body, processed):
             continue
 
         # Use the stored measured length if available
-        pin_length_revolt = pin_obj.get("measured_length", -1.000000)
-        print(f"Using measured length for {pin_key}: {pin_length_revolt:.6f}")
+        from .car_export import known_length
+        pin_length_revolt = known_length(pin_obj, pin_key)
+        print(f"Using measured length for {pin_key}: {pin_length_revolt}")
 
         # Build output string
         params += f"\nPIN {i} {{\t\t; Start Pin\n"
-        params += f"ModelNum\t13\n"
+        params += f"ModelNum\t{model_slot(pin_key)}\n"
         params += f"Offset\t\t0.000000 0.000000 0.000000\n"
-        params += f"Length\t\t{pin_length_revolt:.6f}\n"
+        params += (f"Length\t\t{pin_length_revolt:.6f}\n" if pin_length_revolt is not None
+                   else "; TODO: Length (measure using Copy Pin Params)\n")
         params += f"}}\t\t; End Pin\n\n"
         processed.add(pin_obj.name)
 
@@ -488,18 +454,6 @@ def align_pin_to_upwards(pin_obj):
     # Update the scene to apply changes
     bpy.context.view_layer.update()
 
-def get_objects_by_exact_names(names, parent_object=None):
-    """
-    Retrieves objects by their exact names, optionally filtering by parent object.
-    """
-    objects = {}
-    for name_tuple in names:
-        for name in name_tuple:
-            obj = bpy.data.objects.get(name)
-            if obj and (parent_object is None or obj.parent == parent_object):
-                objects[name_tuple[0]] = obj
-                break
-    return objects
 
 def remove_imported_pins(objects):
     """
@@ -513,7 +467,7 @@ AXLES -----------------------------------------------------------------------
 """
 
 def compare_and_adjust_axle_lengths(imported_object):
-    body = bpy.data.objects.get("body")
+    body = find_body()
     if not body:
         print("Body object not found in the scene.")
         return
@@ -585,15 +539,17 @@ def append_axle_info(params, body, processed):
             continue
 
         # Use the stored measured length if available
-        axle_length_revolt = axle_obj.get("measured_length", 20.000000)
-        print(f"Using measured length for {axle_key}: {axle_length_revolt:.6f}")
+        from .car_export import known_length
+        axle_length_revolt = known_length(axle_obj, axle_key)
+        print(f"Using measured length for {axle_key}: {axle_length_revolt}")
 
         # Build output string
         axle_position = to_revolt_coord(axle_obj.location)
         params += f"\nAXLE {i} {{\t; Start Axle\n"
-        params += f"ModelNum\t9\n"
+        params += f"ModelNum\t{model_slot(axle_key)}\n"
         params += f"Offset\t\t{axle_position[0]:.6f} {axle_position[1]:.6f} {axle_position[2]:.6f}\n"
-        params += f"Length\t\t{axle_length_revolt:.6f}\n"
+        params += (f"Length\t\t{axle_length_revolt:.6f}\n" if axle_length_revolt is not None
+                   else "; TODO: Length (measure using Copy Axle Params)\n")
         params += "}\t\t; End Axle\n"
         processed.add(axle_obj.name)
 
@@ -654,7 +610,7 @@ SPINNER -----------------------------------------------------------------------
 """
 
 def append_spinner_info(params, body, processed):
-    spinner = bpy.data.objects.get("spinner")
+    spinner = find_part("spinner", body)
 
     # New parenting check
     if spinner and spinner.parent == body and spinner.name not in processed:
@@ -662,7 +618,7 @@ def append_spinner_info(params, body, processed):
         x, y, z = spinner_position
 
         params += f"\nSPINNER {{\t; Start Spinner\n"
-        params += f"ModelNum\t13\n"
+        params += f"ModelNum\t{model_slot('spinner')}\n"
         params += f"Offset\t\t{x:.6f} {y:.6f} {z:.6f}\n"
         params += f"}}\t\t; End Spinner\n"
         processed.add(spinner.name)
@@ -677,7 +633,7 @@ AERIAL -----------------------------------------------------------------------
 
 def append_aerial_info(params, body, processed):
     # Directly fetch the aerial object by name and check its parent
-    aerial = bpy.data.objects.get("aerial")
+    aerial = find_part("aerial", body)
     
     # New parenting check
     if aerial and aerial.parent == body and aerial.name not in processed:
@@ -706,31 +662,15 @@ TOOLS -----------------------------------------------------------------------
 """
 
 def get_objects_by_exact_names(name_tuples, parent_object=None):
-    """
-    Retrieves objects matching any of the given exact names provided in tuples.
-    If a parent object is specified, it also checks if they are children of that parent object.
-    """
-    found_objects = {}
-    object_set = set()  # This set will hold all exact names to be matched
-
-    # Flatten the list of tuples and populate the set with exact names
+    found = {}
     for names in name_tuples:
-        object_set.update(names)
-
-    for obj in bpy.data.objects:
-        if obj.name in object_set:
-            if parent_object is None or obj.parent == parent_object:
-                # Assign the object to all possible keys it matches
-                for names in name_tuples:
-                    if obj.name in names:
-                        base_key = names[0]  # Use the first item as the key
-                        found_objects[base_key] = obj
-                        print(f"Found {obj.name} as {base_key}, parent: {obj.parent.name if obj.parent else 'None'}")
-
-    return found_objects
+        obj = find_part(names[0], parent_object, aliases=names[1:])
+        if obj is not None:
+            found[names[0]] = obj
+    return found
 
 def get_body_env_rgb():
-    body = bpy.data.objects.get("body")
+    body = find_body()
     if not body or body.type != 'MESH':
         print("Body object not found or is not a mesh.")
         return "000 000 000"
@@ -784,7 +724,7 @@ def check_and_get_child(name, body, required=True):
     Check if an object exists and is parented to 'body'. 
     If required is True and the check fails, print a warning.
     """
-    obj = bpy.data.objects.get(name)
+    obj = find_part(name, body)
     if not obj:
         if required:
             print(f"Warning: {name} is not found in the scene.")
@@ -805,7 +745,7 @@ def export_file(car_name="car", filepath=None, scene=None):
     params += f";============================================================\n"
     params += f";============================================================\n"
     params += f"Name\t\t\"{car_name}\"\n\n"
-    body = bpy.data.objects.get("body", None)
+    body = find_body()
     processed = set()
 
     params = append_model_info(params, car_name)

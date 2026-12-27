@@ -11,18 +11,22 @@ import struct
 from mathutils import Matrix, Vector
 from .common import to_revolt_axis, to_revolt_coord
 from .rvstruct import Objects, Object
+from .makeitgood import mesh_bounds, setting
 
 def export_file(filepath, scene):
-    objs = [obj for obj in bpy.context.scene.objects if obj.get("is_fob_object")]
+    objs = [obj for obj in scene.objects if obj.get("is_fob_object")]
     objs.sort(key=lambda o: int(o.get("fob_creation_index", 0)), reverse=True)
 
     objects_data = Objects()
     for obj in objs:
-        obj_id = int(obj.get("fob_type", 0))
-        subinfos = [int(obj.get(f"fob_subtype_{i+1}", 0)) for i in range(4)]
-        pos = to_revolt_coord(obj.location)
-
-        matrix = obj.matrix_world.to_3x3().normalized()
+        obj_id = int(setting(obj, "fob_type"))
+        subinfos = [int(setting(obj, f"fob_subtype_{i+1}")) for i in range(4)]
+        if obj.get("rv_mig_mesh"):
+            center, matrix, _ = mesh_bounds(obj)
+        else:
+            center = obj.matrix_world.translation
+            matrix = obj.matrix_world.to_3x3().normalized()
+        pos = to_revolt_coord(center)
         forward = to_revolt_axis((matrix @ Vector((0, 1, 0))).normalized())  # Y
         up      = to_revolt_axis((matrix @ Vector((0, 0, 1))).normalized())  # Z
 

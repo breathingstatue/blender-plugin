@@ -43,7 +43,7 @@ def export_hull(filepath, scene):
     # Only MESH objects can be hulls
     chull_objs = [
         obj for obj in scene.objects
-        if obj.type == "MESH" and (getattr(obj, "is_hull_convex", False) or obj.get("is_hull_convex", False))
+        if obj.type == "MESH" and not obj.get("rv_hull_superseded") and (getattr(obj, "is_hull_convex", False) or obj.get("is_hull_convex", False))
     ]
     hull.chull_count = len(chull_objs)
 
@@ -152,7 +152,7 @@ def process_sphere_hulls(scene):
 
     sphere_objs = [
         obj for obj in scene.objects
-        if obj.type == "MESH" and (getattr(obj, "is_hull_sphere", False) or obj.get("is_hull_sphere", False))
+        if obj.type == "MESH" and not obj.get("rv_hull_superseded") and (getattr(obj, "is_hull_sphere", False) or obj.get("is_hull_sphere", False))
     ]
     interior.sphere_count = len(sphere_objs)
 

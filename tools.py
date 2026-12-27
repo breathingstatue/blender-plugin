@@ -163,8 +163,8 @@ def _update_ai_node_route_vertices(obj):
 
     left = obj.data.vertices[0].co
     right = obj.data.vertices[1].co
-    racing_ratio = _clamp_ai_ratio(obj.get("ai_racing_ratio", getattr(obj, "ai_racing_ratio", 0.5)))
-    preferred_ratio = _clamp_ai_ratio(obj.get("ai_overtake_ratio", getattr(obj, "ai_overtake_ratio", 0.5)))
+    racing_ratio = _clamp_ai_ratio(obj.ai_racing_ratio)
+    preferred_ratio = _clamp_ai_ratio(obj.ai_overtake_ratio)
     obj.data.vertices[2].co = left.lerp(right, racing_ratio)
     obj.data.vertices[3].co = left.lerp(right, preferred_ratio)
     obj.data.update()
@@ -222,8 +222,9 @@ def _update_ai_flags_from_parts(self, context):
 
 
 def _update_ai_wall_flags(self, context):
-    left_flags = 0x03 if bool(self.get("ai_left_wall", getattr(self, "ai_left_wall", False))) else 0
-    right_flags = 0x03 if bool(self.get("ai_right_wall", getattr(self, "ai_right_wall", False))) else 0
+    left_flags, right_flags = fan_in.ai_wall_flags(self)
+    self["ai_left_wall"] = self.ai_left_wall
+    self["ai_right_wall"] = self.ai_right_wall
     current_flags = int(self.get("ai_flags", getattr(self, "ai_flags", 0)))
     self["ai_left_wall_flags"] = left_flags
     self["ai_right_wall_flags"] = right_flags
@@ -463,6 +464,7 @@ def _make_fob_subtype_int_update(index):
         except (TypeError, ValueError):
             value = 0
         value = _clamp_fob_subtype_value(self, index, value)
+        self[f"fob_subtype_{index}"] = value
         if getattr(self, f"fob_subtype_{index}", None) != value:
             _set_fob_subtype_int(self, index, value)
         _set_fob_subtype_enum(self, index, str(value))
@@ -613,10 +615,26 @@ def _route_visual_transform_changed(scene, depsgraph, predicate, state):
 
 
 @persistent
+def schedule_ai_handle_cleanup(_filepath=None):
+    cleanup = fan_in.cleanup_deleted_ai_handles
+    if not bpy.app.timers.is_registered(cleanup):
+        bpy.app.timers.register(cleanup)
+
+
+@persistent
 def ai_route_visual_change_handler(scene, depsgraph=None):
     global _ai_route_visual_update_guard
     if _ai_route_visual_update_guard:
         return
+
+    # Blender's normal Delete command leaves the unselectable child meshes
+    # behind. Defer removal until after dependency graph evaluation.
+    if depsgraph and not bpy.app.timers.is_registered(fan_in.cleanup_deleted_ai_handles):
+        for update in depsgraph.updates:
+            obj = update.id
+            if isinstance(obj, bpy.types.Object) and obj.parent is None and obj.get("is_ai_node_handle"):
+                schedule_ai_handle_cleanup()
+                break
 
     if not _route_visual_transform_changed(scene, depsgraph, _is_ai_node_object, _ai_route_visual_transform_state):
         return
@@ -779,7 +797,8 @@ def set_high_flag(self, value):
     self["flag_high"] = int(value)
     
 def map_strength_to_threshold(strength: int) -> float:
-    return round(0.90 - (strength - 1) * 0.05, 2)
+    # Center strength 4 on 50% occlusion; lower strength gives a tighter shadow.
+    return round(0.65 - (max(1, min(7, strength)) - 1) * 0.05, 2)
 
 def trigger_type_items(self, context):
     return [(str(k), v, "") for k, v in TRIGGER_TYPES.items()]

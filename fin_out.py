@@ -1,4 +1,4 @@
-﻿"""
+"""
 Name:    fin_out
 Purpose: Exports Re-Volt instance files (.fin)
 
@@ -7,10 +7,11 @@ Exports Instance files.
 """
 
 import os
+import io
 import re
 import bpy
-import bmesh
 from . import common, rvstruct, prm_out_for_fin
+from . import model_settings
 from .rvstruct import Instances, Instance, Vector, Matrix, Color
 from .common import (
     to_revolt_coord, to_or_matrix, clean_model_base_name,
@@ -31,11 +32,12 @@ def export_file(filepath, scene):
     def _is_instance(obj):
         return getattr(obj, "is_instance", obj.get("is_instance", False))
 
-    bpy.ops.object.mode_set(mode='OBJECT')
+    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
     print("Switched to Object Mode")
 
     mesh_objects = [
-        obj for obj in bpy.data.objects
+        obj for obj in scene.objects
         if obj.type == 'MESH' and _is_instance(obj)
     ]
     if not mesh_objects:
@@ -44,24 +46,54 @@ def export_file(filepath, scene):
 
     print(f"Found {len(mesh_objects)} mesh objects")
 
-    assign_textures_and_vc_by_texnum(mesh_objects, scene)
+    if not common.get_scene_value(scene, 'level_texture_base', ''):
+        legacy_bases = {common.object_texture_base(obj, scene) for obj in mesh_objects}
+        legacy_bases.discard('')
+        if len(legacy_bases) != 1:
+            raise ValueError('Enter the shared Track / Texture Base before exporting instances.')
+        common.set_scene_value(scene, 'level_texture_base', legacy_bases.pop())
+    for obj in mesh_objects:
+        if not obj.rv_model_filename:
+            obj.rv_model_filename = model_settings.filename(obj, '.prm')
+        obj['rv_material_target'] = 'FIN'
+        obj.is_car_part = False
 
-    exported_mesh_names = set()
+    exported_models = {}
     folder = os.path.dirname(filepath)
 
     for obj in mesh_objects:
-        mesh_full_name = os.path.splitext(obj.name.lower())[0]
-        mesh_base_name = clean_model_base_name(mesh_full_name)
+        # FIN stores eight-character model references, not Blender names.
+        # Compare exported bytes to distinguish truncated-name collisions.
+        meshes = (common.get_all_lod(obj.data.name.split('|')[0])
+                  if '|q' in obj.data.name else [obj.data])
+        stream = io.BytesIO()
+        for mesh in meshes:
+            # FIN carries each object's transform. Keep the shared PRM in
+            # local coordinates so rotated/scaled copies reuse one model.
+            prm = prm_out_for_fin.export_mesh(
+                mesh, obj, scene, filepath, apply_transform=False,
+                prefer_texture_numbers=True)
+            if prm:
+                prm.write(stream)
+        payload = stream.getvalue()
+        base = re.sub(r'[^a-z0-9_-]', '_', model_settings.identity(model_settings.filename(obj, '.prm')))[:8] or 'model'
+        if base in {'con', 'prn', 'aux', 'nul', *(f'com{i}' for i in range(1, 10)),
+                    *(f'lpt{i}' for i in range(1, 10))}:
+            base += '_'
+        mesh_base_name = base
+        index = 1
+        while mesh_base_name in exported_models and exported_models[mesh_base_name] != payload:
+            suffix = str(index)
+            mesh_base_name = base[:8 - len(suffix)] + suffix
+            index += 1
         model_fname = f"{mesh_base_name}.prm"
         export_path = os.path.join(folder, model_fname)
 
-        if mesh_base_name not in exported_mesh_names:
+        if mesh_base_name not in exported_models:
             print(f"Exporting model: {os.path.basename(export_path)}")
-            bpy.ops.object.select_all(action='DESELECT')
-            obj.select_set(True)
-            bpy.context.view_layer.objects.active = obj
-            prm_out_for_fin.export_file(export_path, scene)
-            exported_mesh_names.add(mesh_base_name)
+            with open(export_path, 'wb') as model_file:
+                model_file.write(payload)
+            exported_models[mesh_base_name] = payload
         else:
             print(f"Skipping duplicate export for: {mesh_base_name}")
 
@@ -85,7 +117,7 @@ def export_file(filepath, scene):
             alpha=int((1 - fin_envcol[3]) * 255)
         )
 
-        instance.position = Vector(data=to_revolt_coord(obj.location))
+        instance.position = Vector(data=to_revolt_coord(obj.matrix_world.translation))
         instance.or_matrix = Matrix()
         instance.or_matrix.data = to_or_matrix(obj.matrix_world)
 
@@ -116,204 +148,3 @@ def export_file(filepath, scene):
     with open(filepath, "wb") as fd:
         fin.write(fd)
     print(f"Export complete: {len(fin.instances)} instances exported to {filepath}")
-
-def assign_material_to_meshes(mesh_objects, material_type, scene=None):
-    if not mesh_objects:
-        return
-
-    scene = scene or bpy.context.scene
-
-    if not hasattr(scene, "material_choice"):
-        return
-
-    previous_choice = scene.material_choice
-    scene.material_choice = material_type
-
-    bpy.ops.object.select_all(action='DESELECT')
-    for obj in mesh_objects:
-        obj.select_set(True)
-
-    bpy.context.view_layer.objects.active = mesh_objects[0]
-
-    if bpy.context.object and bpy.context.object.mode != 'OBJECT':
-        bpy.ops.object.mode_set(mode='OBJECT')
-
-    bpy.ops.object.assign_materials_impexp()
-
-    if previous_choice is not None:
-        scene.material_choice = previous_choice
-
-
-def get_base_name_for_layers(obj):
-    if obj.get("is_instance") and "fin_texture_base" in obj:
-        return obj["fin_texture_base"], ''
-    name = re.sub(r'[\._-]\d+$', '', obj.name.lower())
-    for ext in ('.prm', '.w'):
-        if name.endswith(ext):
-            name = name[:-len(ext)]
-            break
-    return name, ''
-
-def texture_available(prefix, use_suffixing):
-    for img in bpy.data.images:
-        name = img.name.lower()
-        if name.startswith("render") or name.startswith("viewer"):
-            continue
-        base = os.path.splitext(name)[0]
-        if use_suffixing and base.startswith(prefix):
-            return True
-        if not use_suffixing and base == prefix or name == prefix or name == prefix + ".bmp":
-            return True
-    return False
-
-def assign_textures_and_vc_by_texnum(mesh_objects, scene=None):
-    """Ensure instance meshes have up-to-date texture/VC materials before export."""
-    if not mesh_objects:
-        return
-
-    scene = scene or bpy.context.scene
-    previous_choice = getattr(scene, "material_choice", None) if scene else None
-
-    try:
-        assign_material_to_meshes(mesh_objects, 'TEX_VC', scene=scene)
-    finally:
-        if scene and previous_choice is not None:
-            scene.material_choice = previous_choice
-
-    def collect_bmp_materials():
-        m = {}
-        for mat in bpy.data.materials:
-            if not mat.use_nodes:
-                continue
-            for node in mat.node_tree.nodes:
-                if node.type == 'TEX_IMAGE' and node.image:
-                    img_name = os.path.basename(node.image.name).lower()
-                    if img_name.endswith('.bmp'):
-                        m[img_name] = mat
-        return m
-
-    # base: prefer FIN base, then scene level, then cleaned object name
-    def resolve_base(obj):
-        if getattr(obj, "is_instance", obj.get("is_instance", False)):
-            base = getattr(obj, "fin_texture_base", obj.get("fin_texture_base", ""))
-            if base:
-                return str(base).strip().lower()
-        level_base = common.get_scene_value(scene, "level_texture_base", "")
-        if level_base:
-            return os.path.splitext(level_base.strip().lower())[0]
-        name = obj.name.lower()
-        name = os.path.splitext(name)[0]
-        # strip trailing .001 style suffixes
-        while name and name[-1].isdigit():
-            name = name[:-1]
-        return ''.join(ch for ch in name if ch.isalnum() or ch in ('_', '-'))
-
-    # 0->'a', 1->'b', ..., 25->'z', 26->'aa', ...
-    def int_to_suffix(tex_num: int) -> str:
-        if tex_num < 0:
-            return ""
-        s = ""
-        n = tex_num
-        # ‘a’ = 0 in your pipeline
-        while True:
-            s = chr((n % 26) + 97) + s
-            n = n // 26 - 1
-            if n < 0:
-                break
-        return s
-
-    def get_or_create_vc_material(obj) -> bpy.types.Material:
-        """Per-object VC material (uses Col + Alpha)."""
-        vc_name = f"{obj.name.split('.')[0]}_Col"
-        mat = bpy.data.materials.get(vc_name)
-        if mat:
-            return mat
-        mat = bpy.data.materials.new(vc_name)
-        mat.use_nodes = True
-        nt = mat.node_tree
-        nt.nodes.clear()
-
-        attr_col = nt.nodes.new('ShaderNodeAttribute')
-        attr_col.attribute_name = 'Col'
-        attr_col.attribute_type = 'GEOMETRY'
-
-        attr_a = nt.nodes.new('ShaderNodeAttribute')
-        attr_a.attribute_name = 'Alpha'
-        attr_a.attribute_type = 'GEOMETRY'
-
-        sep = nt.nodes.new('ShaderNodeSeparateXYZ')
-
-        bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled')
-        outp = nt.nodes.new('ShaderNodeOutputMaterial')
-
-        ln = nt.links
-        ln.new(attr_col.outputs['Color'], bsdf.inputs['Base Color'])
-        ln.new(attr_a.outputs['Color'], sep.inputs['Vector'])
-        ln.new(sep.outputs['X'], bsdf.inputs['Alpha'])
-        ln.new(bsdf.outputs['BSDF'], outp.inputs['Surface'])
-
-        # (Optional) make alpha visible in viewport rendering modes
-        try:
-            mat.blend_method = 'BLEND'
-            mat.shadow_method = 'CLIP'
-            mat.use_backface_culling = False
-        except Exception:
-            pass
-
-        return mat
-
-    bmp_mats = collect_bmp_materials()
-
-    for obj in mesh_objects:
-        if obj.type != 'MESH' or not obj.data:
-            continue
-
-        base = resolve_base(obj)
-        me = obj.data
-
-        bm = bmesh.new()
-        bm.from_mesh(me)
-
-        texnum_layer = bm.faces.layers.int.get("Texture Number")
-        if not texnum_layer:
-            # nothing to do if no layer
-            bm.free()
-            continue
-
-        # ensure VC material is available and in slot list
-        vc_mat = get_or_create_vc_material(obj)
-        if vc_mat.name not in me.materials:
-            me.materials.append(vc_mat)
-        vc_idx = me.materials.find(vc_mat.name)
-
-        for face in bm.faces:
-            tnum = face[texnum_layer]
-            if tnum is None:
-                tnum = -1
-
-            if tnum < 0:
-                # Vertex Colour face
-                face.material_index = vc_idx
-                continue
-
-            # Textured face -> lookup <base><suffix>.bmp
-            suffix = int_to_suffix(int(tnum))
-            img_key = f"{base}{suffix}.bmp"
-            mat = bmp_mats.get(img_key)
-
-            # Fallbacks: direct material by name (with/without .bmp)
-            if not mat:
-                mat = bpy.data.materials.get(img_key) or bpy.data.materials.get(img_key[:-4])
-
-            if not mat:
-                # If we can’t find a material, leave current material as-is
-                # (exporter will still write the correct texnum)
-                continue
-
-            if mat.name not in me.materials:
-                me.materials.append(mat)
-            face.material_index = me.materials.find(mat.name)
-
-        bm.to_mesh(me)
-        me.update()
-        bm.free()

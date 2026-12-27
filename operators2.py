@@ -10,6 +10,7 @@ import mathutils
 from mathutils import Vector as BlenderVector
 
 from . import rvstruct
+from .layers import get_base_name_for_layers
 from .common import FACE_TEXANIM, TEX_PAGES_MAX, msg_box
 from .texanim import copy_frame_to_uv, copy_uv_to_frame, update_ta_current_frame
 
@@ -255,6 +256,8 @@ class BakeShadow(bpy.types.Operator):
     bl_label = "Bake Shadow"
     bl_description = "Creates a shadow plane beneath the selected object"
 
+    for_export: bpy.props.BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+
     def check_for_selected(self, context):
         """Checks if exactly one object is selected and it is the car's body. If not, prompts the user."""
         selected_objects = context.selected_objects
@@ -293,63 +296,13 @@ class BakeShadow(bpy.types.Operator):
         # Set the image node as active for baking
         mat.node_tree.nodes.active = tex_image_node
 
-    def get_brightness_factor(self):
-        return 1.6  # Fixed value — no scene property needed
-
-    def blur_texture_edges(self, material, image):
-        """Applies a blur on the shadow edges using a gradient texture with a fixed blur scale."""
-        nodes = material.node_tree.nodes
-        links = material.node_tree.links
-
-        # Clear existing nodes
-        nodes.clear()
-
-        # Add the image texture node (this is the texture being blurred)
-        tex_image_node = nodes.new('ShaderNodeTexImage')
-        tex_image_node.image = image
-
-        # Add a gradient texture for edge softening
-        gradient_node = nodes.new('ShaderNodeTexGradient')
-        gradient_node.gradient_type = 'RADIAL'
-
-        # Add a mapping node to control the gradient scale (fixed blur strength)
-        mapping_node = nodes.new('ShaderNodeMapping')
-        mapping_node.inputs['Scale'].default_value = (1.5, 1.5, 1.5)  # Fixed blur scale, adjust if necessary
-
-        # Add the color ramp to control the blending of black and white
-        color_ramp_node = nodes.new('ShaderNodeValToRGB')
-        color_ramp_node.color_ramp.interpolation = 'LINEAR'
-
-        # Set the black (background) value
-        color_ramp_node.color_ramp.elements[0].position = 0.5  # Adjust as needed
-        color_ramp_node.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)  # Black
-
-        # Set the white (shadow) value
-        color_ramp_node.color_ramp.elements[1].position = 0.99  # Keep the shadow white
-        color_ramp_node.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)  # White
-
-        # Add a mix node to blend the shadow and the gradient for softening edges
-        mix_node = nodes.new('ShaderNodeMixRGB')
-        mix_node.blend_type = 'MIX'
-        mix_node.inputs['Fac'].default_value = 1.0  # Full opacity
-
-        # Connect the gradient to the mix shader
-        links.new(mapping_node.outputs['Vector'], gradient_node.inputs['Vector'])
-        links.new(gradient_node.outputs['Color'], color_ramp_node.inputs['Fac'])  # Mask for edges
-
-        # Connect the shadow texture to the mix shader
-        links.new(tex_image_node.outputs['Color'], mix_node.inputs[2])
-
-        # Connect the color ramp to the mix node to ensure the shadow stays white
-        links.new(color_ramp_node.outputs['Color'], mix_node.inputs[1])
-
-        # Connect the final mix to the material output
-        output_node = nodes.new('ShaderNodeOutputMaterial')
-        links.new(mix_node.outputs['Color'], output_node.inputs['Surface'])
-
     def bake_and_process(self, context, margin, texture_name_suffix, material, threshold):
-        shadow_resolution = int(context.scene.shadow_resolution)
+        shadow_resolution = int(context.scene.shadow_resolution) * 2
         shadow_tex = bpy.data.images.new(f"Shadow_{texture_name_suffix}", width=shadow_resolution, height=shadow_resolution, alpha=True)
+
+        shadow_tex.colorspace_settings.name = 'Non-Color'
+        # White AO is empty space; an unbaked texel must never invert into a shadow.
+        shadow_tex.generated_color = (1.0, 1.0, 1.0, 1.0)
 
         # Assign bake texture and get node
         tex_image_node = material.node_tree.nodes.new('ShaderNodeTexImage')
@@ -357,77 +310,53 @@ class BakeShadow(bpy.types.Operator):
         tex_image_node.name = "AO_BakeTarget"
         material.node_tree.nodes.active = tex_image_node
 
-        # Ensure the active object is selected
+        # The rectangular plane must occupy the entire square texture. An
+        # aspect-preserving unwrap leaves a large unbaked region in the image.
         shadow_obj = context.active_object
+        if shadow_obj.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
         context.view_layer.objects.active = shadow_obj
         shadow_obj.select_set(True)
-
-        # Ensure UV unwrap
-        bpy.ops.object.mode_set(mode='EDIT')
-        bpy.ops.mesh.select_all(action='SELECT')
-        bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=margin)
-        bpy.ops.object.mode_set(mode='OBJECT')
-
-        print("[DEBUG] Baking AO...")
-        bpy.ops.object.bake(type='AO')
+        mesh = shadow_obj.data
+        uv = mesh.uv_layers.active or mesh.uv_layers.new(name='UVMap')
+        xs, ys = [v.co.x for v in mesh.vertices], [v.co.y for v in mesh.vertices]
+        left, bottom = min(xs), min(ys)
+        width, height = max(xs)-left, max(ys)-bottom
+        if width <= 0 or height <= 0:
+            raise ValueError('Shadow plane has no usable area.')
+        for loop in mesh.loops:
+            vertex = mesh.vertices[loop.vertex_index].co
+            uv.data[loop.index].uv = ((vertex.x-left)/width, (vertex.y-bottom)/height)
+        mesh.update()
+        bake = context.scene.render.bake
+        selected_to_active, previous_margin = bake.use_selected_to_active, bake.margin
+        try:
+            bake.use_selected_to_active = False
+            bake.margin = 0
+            print("[DEBUG] Baking AO...")
+            bpy.ops.object.bake(type='AO')
+        finally:
+            bake.use_selected_to_active = selected_to_active
+            bake.margin = previous_margin
         print("[DEBUG] AO bake done")
 
-        self.fast_shadow_post_process(shadow_tex, threshold)
+        self.fast_shadow_post_process(shadow_tex, threshold,
+            int(context.scene.shadow_resolution), context.scene.shadow_density,
+            context.scene.shadow_edge_softness)
 
         return shadow_tex
 
-    def fast_shadow_post_process(self, image, threshold):
+    def fast_shadow_post_process(self, image, threshold, output_size, density, softness):
+        from .shadow_processing import shadow_pixels
         import numpy as np
-        print(f"[DEBUG] Threshold used: {threshold}")
-
-        pixels = np.array(image.pixels[:], dtype=np.float32).reshape((-1, 4))
-
-        # 1. Invert AO: shadows become white
-        pixels[:, :3] = 1.0 - pixels[:, :3]
-
-        # 2. Thicken shadow via remap
-        pixels[:, :3] = np.clip(pixels[:, :3] ** 0.25, 0.0, 1.0)
-
-        # 3. Apply binary threshold — snap to pure black or white
-        shadow_mask = pixels[:, :3] >= threshold
-        pixels[:, :3] = np.where(shadow_mask, 1.0, 0.0)
-
-        image.pixels[:] = pixels.flatten()
+        width, height = image.size
+        pixels = np.empty(width * height * 4, dtype=np.float32)
+        image.pixels.foreach_get(pixels)
+        result = shadow_pixels(pixels, width, height, threshold, output_size, density, softness)
+        image.scale(output_size, output_size)
+        image.pixels.foreach_set(result)
         image.update()
-        print("[DEBUG] Shadow finalized (thresholded)")
-
-    def bake_blurred_texture_to_image(self, context, shadow_plane, material):
-        """Bakes the blurred shader output into a texture image."""
-        shadow_resolution = int(context.scene.shadow_resolution)
-        shadow_image = bpy.data.images.new(name="shadow", width=shadow_resolution, height=shadow_resolution, alpha=True)
-
-        # Ensure UV map exists
-        if not shadow_plane.data.uv_layers:
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=0.001)
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        # Create and activate image node for bake target
-        nodes = material.node_tree.nodes
-        tex_image_node = nodes.get("Blurred_BakeTarget") or nodes.new('ShaderNodeTexImage')
-        tex_image_node.name = "Blurred_BakeTarget"
-        tex_image_node.image = shadow_image
-        material.node_tree.nodes.active = tex_image_node
-
-        # Set the shadow plane as active
-        context.view_layer.objects.active = shadow_plane
-        shadow_plane.select_set(True)
-
-        # Bake shader result to texture
-        bpy.ops.object.bake(type='COMBINED')
-
-        # Pack image to avoid loss
-        shadow_image.pack()
-
-        # Assign final texture
-        self.assign_final_texture(shadow_plane, shadow_image)
-
-        return shadow_image
 
     def assign_final_texture(self, shadow_plane, shadow_tex):
         """Assigns the final baked shadow texture to the shadow plane."""
@@ -460,6 +389,8 @@ class BakeShadow(bpy.types.Operator):
         original_active = context.view_layer.objects.active
         scene = context.scene
         original_engine = scene.render.engine
+        from .car_parts import find_body
+        shadow_owner = find_body()
 
         print("[DEBUG] Starting BakeShadow operator")
         
@@ -490,14 +421,19 @@ class BakeShadow(bpy.types.Operator):
         
         print("[DEBUG] Light setup complete")
 
-        all_objs = [ob_child for ob_child in context.scene.objects if ob_child.parent == shade_obj] + [shade_obj]
-
-        far_left = min([min([(ob.matrix_world[0][3] + ob.bound_box[i][0] * shade_obj.scale[0]) for i in range(0, 8)]) for ob in all_objs])
-        far_right = max([max([(ob.matrix_world[0][3] + ob.bound_box[i][0] * shade_obj.scale[0]) for i in range(0, 8)]) for ob in all_objs])
-        far_front = max([max([(ob.matrix_world[1][3] + ob.bound_box[i][1] * shade_obj.scale[1]) for i in range(0, 8)]) for ob in all_objs])
-        far_back = min([min([(ob.matrix_world[1][3] + ob.bound_box[i][1] * shade_obj.scale[1]) for i in range(0, 8)]) for ob in all_objs])
-        far_bottom = min([min([(ob.matrix_world[2][3] + ob.bound_box[i][2] * shade_obj.scale[2]) for i in range(0, 8)]) for ob in all_objs])
-        far_top = max([(ob.matrix_world @ BlenderVector(corner))[2] for ob in all_objs for corner in ob.bound_box])
+        from .car_parts import is_car_part, is_collision_part
+        if shadow_owner is not None:
+            all_objs = [obj for obj in scene.objects if obj.type == 'MESH'
+                        and is_car_part(obj) and not is_collision_part(obj) and not obj.hide_render]
+        else:
+            all_objs = [obj for obj in [shade_obj, *shade_obj.children_recursive]
+                        if obj.type == 'MESH' and not is_collision_part(obj) and not obj.hide_render]
+        points = [obj.matrix_world @ BlenderVector(corner) for obj in all_objs for corner in obj.bound_box]
+        if not points:
+            raise ValueError('No visible car meshes are available for shadow baking.')
+        far_left, far_right = min(p.x for p in points), max(p.x for p in points)
+        far_back, far_front = min(p.y for p in points), max(p.y for p in points)
+        far_bottom, far_top = min(p.z for p in points), max(p.z for p in points)
 
         dim_x = abs(far_left - far_right)
         dim_y = abs(far_front - far_back)
@@ -522,23 +458,25 @@ class BakeShadow(bpy.types.Operator):
         shadow_plane = context.active_object
         shadow_plane.name = 'ShadowPlane'
 
-        sphor = (shadow_plane.location[0] - (shadow_plane.dimensions[0] / 2))
-        spver = ((shadow_plane.dimensions[1] / 2) - shadow_plane.location[1])
-
-        sleft = (sphor - shade_obj.location[0]) * 100
-        sright = (shade_obj.location[0] - sphor) * 100
-        sfront = (spver - shade_obj.location[1]) * 100
-        sback = (shade_obj.location[1] - spver) * 100
-        sheight = (far_bottom - shade_obj.location[2]) * 100
+        # Fit the bake plane to the complete car, including unparented wheels.
+        # SHADOWTABLE describes this exact plane, relative to the body origin.
+        from .common import to_revolt_scale
+        # A square world-space projection preserves the car's proportions in
+        # the square bitmap instead of stretching its footprint to fill it.
+        width = length = max(dim_x, dim_y, .001) * 1.5
+        shadow_plane.scale.x = width
+        shadow_plane.scale.y = length
+        origin = (shadow_owner or shade_obj).matrix_world.translation
+        sleft = to_revolt_scale(loc[0] - width / 2 - origin.x)
+        sright = to_revolt_scale(loc[0] + width / 2 - origin.x)
+        sfront = to_revolt_scale(loc[1] + length / 2 - origin.y)
+        sback = to_revolt_scale(loc[1] - length / 2 - origin.y)
+        sheight = to_revolt_scale(loc[2] - origin.z)
         shtable = ";)SHADOWTABLE {:.4f} {:.4f} {:.4f} {:.4f} {:.4f}".format(
             sleft, sright, sfront, sback, sheight)
-
         scene["shadow_table"] = shtable
         scene.shadow_table = shtable
 
-        shadow_plane.scale.x *= 1.5
-        shadow_plane.scale.y *= 1.5
-        
         print(f"[DEBUG] ShadowPlane created at {shadow_plane.location}")
 
         # Apply scale
@@ -565,23 +503,24 @@ class BakeShadow(bpy.types.Operator):
             threshold=threshold
         )
 
-        # Apply edge softening effect
-        self.blur_texture_edges(mat, shadow_tex1)
-        print("[DEBUG] Blur node setup complete")
-        
-        # Assign final texture to ShadowPlane material
-        self.assign_final_texture(shadow_plane, shadow_tex1)
-        print("[DEBUG] Final texture assigned")
+        # Export the processed AO mask directly. A second lit bake would alter
+        # its grayscale density and is unnecessary after filtering/downsampling.
+        blurred_texture_image = shadow_tex1
+        blurred_texture_image.name = 'shadow'
+        blurred_texture_image.pack()
+        self.assign_final_texture(shadow_plane, blurred_texture_image)
+        # The preview plane is removed below, so retain an explicit reference
+        # for Export Car instead of relying on mesh material discovery.
+        blurred_texture_image.use_fake_user = True
+        scene['rv_shadow_image'] = blurred_texture_image
+        scene['rv_shadow_table'] = shtable
+        if shadow_owner is not None:
+            shadow_owner['rv_shadow_image'] = blurred_texture_image
+            shadow_owner['rv_shadow_table'] = shtable
+        print(f"[DEBUG] Processed shadow ready: {blurred_texture_image.name}")
 
-        # Bake the blurred texture to a UV image and assign it to the shadow plane
-        blurred_texture_image = self.bake_blurred_texture_to_image(context, shadow_plane, mat)
-        print(f"[DEBUG] Blurred texture bake done, image: {blurred_texture_image.name}")
-
-        # **Remove Shadow_bake1 texture after baking**
         print("[DEBUG] Cleanup phase started")
-        if "Shadow_Bake1" in bpy.data.images:
-            bpy.data.images.remove(bpy.data.images["Shadow_Bake1"])
-            
+
         # Remove ShadowPlane after baking is done
         bpy.data.objects.remove(shadow_plane, do_unlink=True)
 
@@ -620,7 +559,8 @@ class BakeShadow(bpy.types.Operator):
         self.restore_selection(context, original_selection, original_active)
 
         # Replace confirm_shadow_save with a message box
-        msg_box("'shadow' has been baked and\n can be found in the Texture Images list.", "INFO")
+        if not self.for_export:
+            msg_box("'shadow' has been baked and\n can be found in the Texture Images list.", "INFO")
 
         return {"FINISHED"}
     
@@ -661,17 +601,7 @@ class BakeVertex(bpy.types.Operator):
     )
     
     def get_base_name_for_layers(self, obj):
-        base_name = obj.name.split('.')[0]
-        extension = ""
-
-        specific_parts = ["body", "wheel", "axle", "spring"]
-
-        if ".w" in obj.name:
-            extension = ".w"
-        elif ".prm" in obj.name or any(part in obj.name for part in specific_parts):
-            extension = ".prm"
-
-        return f"{base_name}{extension}"
+        return get_base_name_for_layers(obj)[0]
 
     def execute(self, context):
         scene = context.scene
@@ -924,17 +854,7 @@ class BatchBakeVertexToEnv(bpy.types.Operator):
     )
     
     def get_base_name_for_layers(self, obj):
-        base_name = obj.name.split('.')[0]
-        extension = ""
-
-        specific_parts = ["body", "wheel", "axle", "spring"]
-
-        if ".w" in obj.name:
-            extension = ".w"
-        elif ".prm" in obj.name or any(part in obj.name for part in specific_parts):
-            extension = ".prm"
-
-        return f"{base_name}{extension}"
+        return get_base_name_for_layers(obj)[0]
 
     def batch_bake(self, context):
         scene = context.scene
@@ -1125,17 +1045,7 @@ class BakeVertexToRGBModelColor(bpy.types.Operator):
     )
     
     def get_base_name_for_layers(self, obj):
-        base_name = obj.name.split('.')[0]
-        extension = ""
-
-        specific_parts = ["body", "wheel", "axle", "spring"]
-
-        if ".w" in obj.name:
-            extension = ".w"
-        elif ".prm" in obj.name or any(part in obj.name for part in specific_parts):
-            extension = ".prm"
-
-        return f"{base_name}{extension}"
+        return get_base_name_for_layers(obj)[0]
 
     def batch_bake(self, context):
         scene = context.scene

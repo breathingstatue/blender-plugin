@@ -1,4 +1,4 @@
-﻿"""
+"""
 Name:    m_out
 Purpose: Exports Re-Volt model files (.m)
 
@@ -10,7 +10,7 @@ import os
 import bpy
 import bmesh
 from mathutils import Color, Vector, Matrix
-from . import common, rvstruct, img_in, layers
+from . import common, rvstruct, img_in, layers, model_settings
 from .common import (
     dprint, get_all_lod, triangulate_ngons, queue_error, FACE_PROP_MASK,
     FACE_QUAD, texture_to_int, FACE_ENV, FACE_TEXANIM,
@@ -19,18 +19,17 @@ from .common import (
 )
 from .layers import *
 from .rvstruct import Model
+from .export_diagnostics import TextureDiagnostics
 
 def export_file(filepath, scene):
     obj = bpy.context.view_layer.objects.active
+    if obj is None or obj.type != 'MESH':
+        raise ValueError('Select a mesh model to export.')
     print(f"Exporting M for {obj.name}...")
 
     bpy.ops.object.mode_set(mode='OBJECT')
 
-    mesh_objects = [o for o in scene.objects if o.type == 'MESH']
-
-    set_material_to_col(mesh_objects)
-    bpy.context.view_layer.update()
-    set_material_to_texture(mesh_objects)
+    model_settings.require(obj, scene)
 
     meshes = []
     if "|q" in obj.data.name:
@@ -62,38 +61,19 @@ def export_file(filepath, scene):
 
     with open(filepath, "wb") as file:
         model.write(file)
+    obj.rv_model_filename = os.path.basename(filepath)
 
 def get_texture_from_material(face, obj):
-    if not obj.material_slots:
-        print(f"[DEBUG] Object '{obj.name}' has no material slots.")
-        return None
-
-    if face.material_index >= len(obj.material_slots):
-        print(f"[DEBUG] Face {face.index} references invalid material index {face.material_index}.")
-        return None
-
-    mat = obj.material_slots[face.material_index].material
-    if not mat:
-        print(f"[DEBUG] No material assigned to slot {face.material_index}.")
-        return None
-
-    print(f"[DEBUG] Face {face.index} uses material '{mat.name}'.")
-
-    # First: Try node-based method
-    if mat.use_nodes:
-        for node in mat.node_tree.nodes:
-            print(f"[DEBUG] Checking node '{node.name}' of type '{node.type}'...")
-            if node.type == 'TEX_IMAGE':
-                if node.image:
-                    print(f"[DEBUG] Found TEX_IMAGE node with image '{node.image.name}' (filepath: '{node.image.filepath}')")
-                    return node.image
-                else:
-                    print(f"[DEBUG] TEX_IMAGE node has no image assigned.")
-
-    print(f"[DEBUG] No TEX_IMAGE node with image found in material '{mat.name}'")
+    if face.material_index < len(obj.material_slots):
+        mat = obj.material_slots[face.material_index].material
+        if mat and mat.use_nodes and mat.node_tree:
+            return next((node.image for node in mat.node_tree.nodes
+                         if node.type == 'TEX_IMAGE' and node.image), None)
     return None
 
+
 def export_mesh(me, obj, scene, filepath, model):
+    config = model_settings.require(obj, scene)
     bm = bmesh.new()
     bm.from_mesh(me)
 
@@ -132,28 +112,9 @@ def export_mesh(me, obj, scene, filepath, model):
     model.polygon_count += len(bm.faces)
     model.vertex_count += len(bm.verts)
 
-    # Determine texture prefix based on model-specific settings
-    model_name = obj.name.lower().split('.')[0]
-
-    prefix = common.get_scene_value(scene, "level_texture_base", "").lower()
-
-    for i in range(MAX_MODEL_SLOTS):
-        if common.get_scene_value(scene, f"m_model_name_{i}", "").lower() == model_name:
-            mode = common.get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-            path = common.get_scene_value(scene, f"m_texture_path_{i}", "")
-
-            if mode == "TEXTURE_NAME" and path:
-                prefix = os.path.splitext(os.path.basename(path))[0].lower()
-            elif mode == "LEVEL_TEXTURES" and path:
-                normalized_path = path.rstrip("/\\")
-                if os.path.isdir(normalized_path):
-                    prefix = os.path.basename(normalized_path).lower()
-                else:
-                    # If a single file is provided, fall back to its parent directory name
-                    directory = os.path.basename(os.path.dirname(normalized_path))
-                    prefix = directory.lower() if directory else os.path.splitext(os.path.basename(normalized_path))[0].lower()
-
-            break
+    mode = config['mode']
+    prefix = model_settings.texture_base(config, scene)
+    diagnostics = TextureDiagnostics(obj, me, prefix, me.uv_layers.get('UVMap'))
 
     for face in bm.faces:
         poly = rvstruct.Polygon()
@@ -169,32 +130,29 @@ def export_mesh(me, obj, scene, filepath, model):
         anim_slot_layer = bm.faces.layers.int.get("Anim Slot")
         is_texanim = bool(poly.type & FACE_TEXANIM)
 
-        if is_texanim and anim_slot_layer:
+        source = 'materials'
+        if mode == 'VERTEX_COLOR':
+            source = 'vertex colours'
+            poly.texture = -1
+            poly.type &= ~FACE_TEXANIM
+        elif is_texanim and anim_slot_layer:
             # Animated face: poly.texture is the *animation index*
             poly.texture = face[anim_slot_layer]
-            print(f"[ANIM] Face {face.index}: Using Anim Slot layer → {poly.texture}")
+            source = 'animation'
 
         elif texnum_layer:
             # Non-animated (or no Anim Slot): always honor Texture Number if it exists
-            poly.texture = face[texnum_layer]
-            print(f"[OK] Face {face.index}: Using Texture Number layer → {poly.texture}")
+            poly.texture = 0 if mode == 'TEXTURE_NAME' and face[texnum_layer] >= 0 else face[texnum_layer]
+            source = 'texture numbers'
 
         else:
-            # Fallback: derive texture from material
-            image = get_texture_from_material(face, obj)
-            if image:
-                image_name = image.name
-                image_base = os.path.splitext(image_name)[0].lower()
-
-                if image_base == "fxpage1" or image_base == prefix:
-                    poly.texture = 0
-                    print(f"[INFO] Face {face.index}: '{image_base}' matched base '{prefix}' → index 0")
-                else:
-                    poly.texture = texture_to_int(image_name, prefix=prefix)
-                    print(f"[INFO] Face {face.index}: '{image_name}' with prefix '{prefix}' → index {poly.texture}")
+            mat = obj.material_slots[face.material_index].material if face.material_index < len(obj.material_slots) else None
+            if mode == 'TEXTURE_NAME':
+                poly.texture = 0 if get_texture_from_material(face, obj) else -1
             else:
-                poly.texture = -1  # Ensure it's marked untextured
-                print(f"[INFO] Face {face.index}: No texture assigned → index -1")
+                poly.texture = common.texture_page_from_material(mat, prefix)
+
+        diagnostics.record(face, poly.texture, source)
 
         vert_order = [2, 1, 0, 3] if not is_quad else [3, 2, 1, 0]
 
@@ -236,6 +194,7 @@ def export_mesh(me, obj, scene, filepath, model):
         rvvert.normal = rvstruct.Vector(data=normal)
         model.vertices.append(rvvert)
 
+    diagnostics.report()
     bm.free()
 
 def set_material_to_col(mesh_objects):

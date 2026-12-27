@@ -3,10 +3,9 @@ Name:    fld_out
 Purpose: Exports Re-Volt force field files (.fld)
 """
 
-from mathutils import Vector
-
 from . import rvstruct
-from .common import SCALE, dprint, to_revolt_axis, to_revolt_coord
+from .makeitgood import field_transform
+from .common import dprint, to_revolt_axis, to_revolt_coord
 
 
 FIELD_TYPE_TO_ID = {
@@ -59,15 +58,6 @@ def _encode_raw_type(obj):
     return raw
 
 
-def _field_size_from_object(obj):
-    scale = Vector(obj.scale)
-    return (
-        abs(float(scale.x)) / SCALE,
-        abs(float(scale.y)) / SCALE,
-        abs(float(scale.z)) / SCALE,
-    )
-
-
 def export_file(filepath, scene):
     fields = rvstruct.ForceFields()
     field_objs = [
@@ -79,13 +69,12 @@ def export_file(filepath, scene):
     for obj in field_objs:
         field = rvstruct.ForceField()
         field.raw_type = _encode_raw_type(obj)
-        field.position = rvstruct.Vector(data=to_revolt_coord(obj.location))
-
-        R_bl = obj.matrix_world.to_quaternion().to_matrix()
+        center, R_bl, field_size = field_transform(obj)
+        field.position = rvstruct.Vector(data=to_revolt_coord(center))
         field.matrix = rvstruct.Matrix()
         field.matrix.data = _blender_R_to_rv_R3_rows(R_bl)
 
-        field.size = rvstruct.Vector(data=_field_size_from_object(obj))
+        field.size = rvstruct.Vector(data=field_size)
         direction = getattr(obj, "force_field_direction", obj.get("force_field_direction", (0.0, -1.0, 0.0)))
         field.direction = rvstruct.Vector(data=tuple(float(v) for v in direction[:3]))
         field.magnitude = float(getattr(obj, "force_field_magnitude", obj.get("force_field_magnitude", 0.0)))

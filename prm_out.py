@@ -1,4 +1,4 @@
-﻿"""
+"""
 Name:    prm_out
 Purpose: Exports Probe mesh files (.prm)
 
@@ -23,6 +23,8 @@ from .common import (
 )
 from .common import to_revolt_coord, to_revolt_axis, rvbbox_from_bm, center_from_rvbbox, radius_from_bmesh
 from .layers import *
+from .car_parts import is_car_part
+from .export_diagnostics import TextureDiagnostics
 
 # --- Proper module reloads for development mode ---
 if "bpy" in locals():
@@ -31,11 +33,6 @@ if "bpy" in locals():
     importlib.reload(img_in)
     importlib.reload(layers)
 
-
-# Track logs to avoid spamming the console during export
-_material_texture_logs = set()
-_texture_assignment_logs = set()
-_missing_texture_logged = False
 
 def export_file(filepath, scene):
     obj = bpy.context.view_layer.objects.active
@@ -47,27 +44,12 @@ def export_file(filepath, scene):
     original_active = bpy.context.view_layer.objects.active
     original_selection = list(bpy.context.selected_objects)
 
-    # Reset log caches for this export run
-    _material_texture_logs.clear()
-    _texture_assignment_logs.clear()
-    global _missing_texture_logged
-    _missing_texture_logged = False
-
     try:
         # Ensure we're in object mode before any operations
         bpy.ops.object.mode_set(mode='OBJECT')
 
-        # Get all mesh objects in the scene
-        mesh_objects = [obj for obj in scene.objects if obj.type == 'MESH']
-        print(f"Found {len(mesh_objects)} mesh objects in the scene.")
-
-        # Run material assignment for both COL and UV_TEX
-        set_material_to_col(mesh_objects)
-
-        # Force an update of the view layer
-        bpy.context.view_layer.update()
-
-        set_material_to_texture(mesh_objects)
+        # Read existing face layers and materials. Rebuilding viewport shaders
+        # here used to leave COL assigned when the texture lookup failed.
 
         # Checks if other LoDs are present
         if "|q" in obj.data.name:
@@ -106,68 +88,18 @@ def export_file(filepath, scene):
                 pass
 
 def get_texture_from_material(face, obj, default_texture_name=None):
-    global _material_texture_logs, _missing_texture_logged
-    # Check if the object has materials
-    if obj.material_slots:
-        if face.material_index < len(obj.material_slots):
-            mat = obj.material_slots[face.material_index].material
-            if mat and mat.node_tree:
-                for node in mat.node_tree.nodes:
-                    if node.type == 'TEX_IMAGE':
-                        image = node.image
-                        if image:
-                            # Check if the image name matches 'car' or the object's name
-                            if image.name == 'car' or image.name == obj.name.split('.')[0]:
-                                log_key = (mat.name, image.name)
-                                if log_key not in _material_texture_logs:
-                                    dprint(f"Found matching image: {image.name} for material: {mat.name} on {obj.name}")
-                                    _material_texture_logs.add(log_key)
-                                # Rename the material to match the texture name without duplicating '.bmp'
-                                if not image.name.endswith('.bmp'):
-                                    mat.name = f"{image.name}.bmp"
-                                else:
-                                    mat.name = image.name
-                                return image
-                            else:
-                                log_key = (mat.name, image.name)
-                                if log_key not in _material_texture_logs:
-                                    dprint(f"Found image: {image.name} for material: {mat.name} on {obj.name}")
-                                    _material_texture_logs.add(log_key)
-                                # Rename the material to match the texture name without duplicating '.bmp'
-                                if not image.name.endswith('.bmp'):
-                                    mat.name = f"{image.name}.bmp"
-                                else:
-                                    mat.name = image.name
-                                return image
-                        else:
-                            log_key = (mat.name, "NO_IMAGE")
-                            if log_key not in _material_texture_logs:
-                                dprint(f"No image found for material: {mat.name} on {obj.name}")
-                                _material_texture_logs.add(log_key)
-
-    # Fallback to default texture if specified
+    if face.material_index < len(obj.material_slots):
+        mat = obj.material_slots[face.material_index].material
+        if mat and mat.node_tree:
+            for node in mat.node_tree.nodes:
+                if node.type == 'TEX_IMAGE' and node.image:
+                    return node.image
     if default_texture_name:
-        default_texture = bpy.data.images.get(default_texture_name)
-        if default_texture:
-            log_key = ("DEFAULT", default_texture_name)
-            if log_key not in _material_texture_logs:
-                dprint(f"Using default texture image {default_texture_name} for {obj.name}")
-                _material_texture_logs.add(log_key)
-            return default_texture
-        else:
-            log_key = ("DEFAULT_MISSING", default_texture_name)
-            if log_key not in _material_texture_logs:
-                dprint(f"Default texture {default_texture_name} not found for {obj.name}")
-                _material_texture_logs.add(log_key)
-
-    # Final fallback if no image is found
-    if not _missing_texture_logged:
-        print(f"Error: No material or texture found for {obj.name}")
-        _missing_texture_logged = True
+        return bpy.data.images.get(default_texture_name)
     return None
 
+
 def export_mesh(me, obj, scene, filepath, world=None):
-    global _missing_texture_logged
     """
     This exports an object to an rvstruct object. This is also used for .w
     meshes since they're pretty much the same as PRM. The only additions are
@@ -246,8 +178,9 @@ def export_mesh(me, obj, scene, filepath, world=None):
                        bm.faces.layers.float.new("EnvAlpha"))
     va_layer = (bm.loops.layers.color.get("Alpha") or
                 bm.loops.layers.color.new("Alpha"))
-    texnum_layer = (bm.faces.layers.int.get("Texture Number") or
-                bm.loops.layers.int.new("Texture Number"))
+    # A freshly authored mesh may not have Re-Volt face attributes yet. Fall
+    # back to its materials; a loop layer cannot be indexed using a BMFace.
+    texnum_layer = bm.faces.layers.int.get("Texture Number")
     type_layer = (bm.faces.layers.int.get("Type") or 
                 bm.faces.layers.int.new("Type"))
 
@@ -273,6 +206,10 @@ def export_mesh(me, obj, scene, filepath, world=None):
         )
         return None
 
+    prefix = common.object_texture_base(obj, scene)
+    diagnostics = TextureDiagnostics(obj, me, prefix, uv_layer)
+    if scene.use_tex_num and texnum_layer is None:
+        diagnostics.warn('Texture Number layer is missing; falling back to materials')
     for face in bm.faces:
         poly = rvstruct.Polygon()
         is_quad = len(face.verts) == 4
@@ -287,34 +224,32 @@ def export_mesh(me, obj, scene, filepath, world=None):
         anim_slot_layer = bm.faces.layers.int.get("Anim Slot")
         is_texanim = bool(poly.type & FACE_TEXANIM)
 
+        image = None
         if is_texanim and anim_slot_layer:
-            # Animated face: poly.texture is index into World.animations[]
             poly.texture = face[anim_slot_layer]
-            print(f"[ANIM] Face {face.index}: Using Anim Slot layer → {poly.texture}")
-            image = None  # purely for debug print below
+            source = 'animation'
         elif scene.use_tex_num and texnum_layer:
-            # Non-animated or no Anim Slot: use Texture Number layer
             poly.texture = face[texnum_layer]
-            print(f"[OK] Face {face.index}: Using Texture Number layer → {poly.texture}")
-            image = None
+            source = 'texture numbers'
         else:
-            # Falls back to material-based texture name
-            if world is None:
-                # PRM export
-                image = get_texture_from_material(face, obj)
+            source = 'materials'
+            image = get_texture_from_material(face, obj)
+            # COL/ENV/alpha preview shaders may have no image node. Their saved
+            # face pages still export without switching the viewport material.
+            if image is None and texnum_layer is not None:
+                poly.texture = face[texnum_layer]
+                source = 'texture numbers (material fallback)'
             else:
-                # World export: may use scene.default_texture_name
-                image = get_texture_from_material(face, obj, scene.default_texture_name)
-
-            if image:
-                print(f"Assigning texture: {image.name} to face")
-                poly.texture = texture_to_int(image.name)
-            else:
-                print(f"No texture assigned to face")
-                poly.texture = -1
-        # --- END slot / page resolution ---
-
-        print(f"Face texture index = {poly.texture} ({image.name if image else 'NO IMAGE'})")
+                if image is None and world is not None and scene.default_texture_name:
+                    image = bpy.data.images.get(scene.default_texture_name)
+                    if image is not None:
+                        source = 'default texture'
+                if image:
+                    poly.texture = (0 if world is None and is_car_part(obj) else
+                                    texture_to_int(image.name, prefix=prefix))
+                else:
+                    poly.texture = -1
+        diagnostics.record(face, poly.texture, source, image)
 
         # Sets vertex indices for the polygon
         vert_order = [2, 1, 0, 3] if not is_quad else [3, 2, 1, 0]
@@ -383,6 +318,7 @@ def export_mesh(me, obj, scene, filepath, world=None):
         prm.bound_ball_radius = radius
         prm.bbox = rvstruct.BoundingBox(data=rvbbox)
 
+    diagnostics.report()
     bm.free()
     return prm
 
@@ -413,7 +349,7 @@ def set_material_to_col(mesh_objects):
         bpy.ops.object.mode_set(mode='OBJECT')
 
     # Let the operator handle edit mode + face selection
-    bpy.ops.object.assign_materials_impexp()
+    bpy.ops.object.assign_materials_impexp(selected_only=True)
 
     print("Assigned COL materials to all mesh objects.")
 
@@ -445,6 +381,6 @@ def set_material_to_texture(mesh_objects):
         bpy.ops.object.mode_set(mode='OBJECT')
 
     # Let the operator handle edit mode + face selection
-    bpy.ops.object.assign_materials_impexp()
+    bpy.ops.object.assign_materials_impexp(selected_only=True)
 
     print("Assigned UV_TEX materials to all mesh objects.")

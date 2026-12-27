@@ -6,6 +6,99 @@ place 'io_revolt' in Blender/"version"/scripts/addons_core/
 
 -Theman with the help of AI and a bunch of friends in the RV I/O community.
 
+20.26.62
+Triggers and Hull Spheres are now created at the 3D Cursor
+Updated Manual
+
+20.26.61
+Shift Track Zone IDs function
+Reverse AI Nodes function
+Reverse Pos Nodes function
+
+20.26.60
+MAKEITGOOD-files are exported as completely Transformed
+
+20.26.59
+"Thicken Thin Walls" .ncp export setting - ON by default
+
+20.26.58
+Removed Double-Sided NCP property
+
+20.26.56
+Improved AI Nodes Automation
+Improved POS Nodes Automation
+
+20.26.54
+Improved MAKEITGOOD panel
+
+Instructions:
+
+In Object Mode, select a mesh and open **Scene Properties → MAKEITGOOD → From Active Mesh**. Choose an FOB object, trigger, visibox, track zone, force field or light.
+
+- **From Bounds** builds a separate wire box around the mesh, including visible modifiers. Visiboxes use world-aligned bounds.
+- **Duplicate Mesh** creates a separate copy with the visible modifiers applied.
+- **Convert in Place** uses the active mesh itself.
+
+Use **Copy Attributes** on an existing MAKEITGOOD object, select a destination mesh and click **Paste**.
+
+20.26.53
+Some minor UI enhancement for Object Animations
+
+20.26.52
+Improvements to Material Designer
+Object Animations Import / Export / Edit
+
+Instructions:
+
+Open **Scene Properties → Object Animations → Import** and choose the level's `custom_animations.txt`. Pick an animation by name in the slot menu and play or scrub the Blender timeline. The preview loads the level's `custom/*.m` models, looks for a sibling game `models` folder.
+**Export** writes the animation definitions for every slot. Open it in Blender's Text Editor to add model declarations, bones, slots or effects.
+
+**New** starts an animation for the active mesh.
+**Remove Preview** removes the animation from the Viewport and Playback.
+**Refresh** updates the viewport mesh and motion.
+**Fit Timeline** sets the end frame to cover the selected animation.
+
+**Edit Animation and Bone** changes playback mode, trigger requirement, model assignment, parent and rest offsets. 
+
+Choose a bone and keyframe, then use **Edit Keyframe Motion** to change its relative translation, rotation axis, degrees of rotation, or visibility. 
+The **+** beside the keyframe number appends a one-second hold.
+
+20.26.50
+Removed an unnecessary texture name prompt in the .fin import function.
+
+20.26.49
+Bugfix: Defer model-settings migration until Blender has finished registering the add-on.
+Fixed a bug that prevented materials from showing correctly during .prm and .w export.
+
+20.26.48
+Fixes and improvements to Texture Base Naming
+
+20.26.47
+Fixed the .fin (Instance) Export
+
+20.26.46
+Improved name handling - custom names of meshes are approved for Tracks, Cars, and Instances
+Improved Export Car - Includes the setup for Orientation, Shadow and Hull
+Improved Car Shadow creation tool
+Improved Align Car to Re-Volt tool
+
+20.26.45
+Unified the filename prompt
+Fixed the creating of EnvMap colour
+Improved Material Designer
+Visual changes
+
+20.26.44
+Added Function: Material Designer in Material Properties.
+Removed Function: Re-Export
+Added Function: Export Car
+Car part export now suggests the object's filename automatically.
+Imported car parts retain their source filenames
+Fixed world export failing when no object is active.
+
+20.26.37
+Legacy Import for .w files without written Texture Animations.
+
 20.26.36
 Improved Vertex Colour Baking
 

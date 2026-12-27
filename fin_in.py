@@ -66,7 +66,9 @@ def import_file(filepath, scene, texture_base_name=None, mesh_extension=".prm"):
     with open(filepath, 'rb') as file:
         filename = os.path.basename(filepath)
         level_name = os.path.splitext(filename)[0]
-        texture_base_name = texture_base_name or level_name
+        texture_base_name = (texture_base_name or common.get_scene_value(scene, 'level_texture_base', '') or level_name).strip().lower()
+        if not common.get_scene_value(scene, 'level_texture_base', ''):
+            common.set_scene_value(scene, 'level_texture_base', texture_base_name)
         fin = Instances(file)
         dprint(f"Imported FIN file with {len(fin.instances)} instances.")
 
@@ -85,6 +87,22 @@ def import_file(filepath, scene, texture_base_name=None, mesh_extension=".prm"):
 # Single instance import
 # ---------------------------------------------------------------------------
 
+def instance_filename(filenames, raw_name, mesh_extension):
+    """FIN names are truncated, so prefer an exact match, then the shortest prefix match."""
+    candidates = []
+    for f in filenames:
+        f_lower = f.lower()
+        name_no_ext, ext = os.path.splitext(f_lower)
+        if ext != mesh_extension:
+            continue
+        if name_no_ext == raw_name:
+            candidates.append((0, len(name_no_ext), f))
+        elif name_no_ext.startswith(raw_name):
+            candidates.append((1, len(name_no_ext), f))
+
+    return min(candidates)[2] if candidates else None
+
+
 def import_instance(filepath, scene, instance, texture_base_name, mesh_cache, name_counter, mesh_extension=".prm"):
     folder = os.path.dirname(filepath)
     raw_name = instance.name.rstrip("\x00").lower()
@@ -95,18 +113,7 @@ def import_instance(filepath, scene, instance, texture_base_name, mesh_cache, na
         dprint(f"Skipping instance NCP for '{raw_name}' because No Object Collision is set.")
         return None
 
-    candidates = []
-    for f in os.listdir(folder):
-        f_lower = f.lower()
-        name_no_ext, ext = os.path.splitext(f_lower)
-        if ext != mesh_extension:
-            continue
-        if name_no_ext == raw_name:
-            candidates.append((0, len(name_no_ext), f))
-        elif name_no_ext.startswith(raw_name):
-            candidates.append((1, len(name_no_ext), f))
-
-    matched_filename = sorted(candidates)[0][2] if candidates else None
+    matched_filename = instance_filename(os.listdir(folder), raw_name, mesh_extension)
 
     if matched_filename:
         base_name = os.path.splitext(matched_filename)[0]
@@ -168,6 +175,7 @@ def import_instance(filepath, scene, instance, texture_base_name, mesh_cache, na
     instance_obj["is_instance"] = True
     instance_obj["fin_texture_base"] = texture_base_name
     instance_obj["source_path"] = os.path.join(folder, matched_filename)
+    instance_obj.rv_model_filename = matched_filename
     if mesh_extension == ".ncp":
         instance_obj["is_ncp_collision"] = True
         instance_obj.display_type = "WIRE"

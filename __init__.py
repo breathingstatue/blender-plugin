@@ -24,6 +24,7 @@ from bpy.props import (
 from . import (
     carinfo,
     common,
+    makeitgood,
     fin_in,
     fin_out,
     fan_in,
@@ -75,6 +76,7 @@ from .ui import (
     light,
     migpanel,
     objectpanel,
+    object_animations as object_animations_ui,
     settings,
     texanim as texanim_ui,
     vertex,
@@ -83,19 +85,25 @@ from .ui import (
 
 from .common import DialogOperator, TEX_ANIM_MAX, MAX_MODEL_SLOTS
 from .common import TEX_PAGES_MAX, FACE_DOUBLE, FACE_TRANSLUCENT, FACE_MIRROR, FACE_TRANSL_TYPE, FACE_TEXANIM, FACE_NOENV, FACE_ENV, FACE_CLOTH
-from .common import FACE_SKIP, NCP_DOUBLE, NCP_NO_SKID, NCP_OIL, NCP_NON_PLANAR, NCP_OBJECT_ONLY, NCP_CAMERA_ONLY, NCP_NOCOLL, MATERIALS
+from .common import FACE_SKIP, NCP_NO_SKID, NCP_OIL, NCP_NON_PLANAR, NCP_OBJECT_ONLY, NCP_CAMERA_ONLY, NCP_NOCOLL, MATERIALS
 from .fob_subtypes import OBJECT_TYPE_NAMES, fob_subtype_range_property_name
 from .layers import select_ncp_material, get_face_material, set_face_material, set_face_texture, get_face_texture, update_envmapping
 from .layers import update_no_envmapping, set_face_ncp_property, get_face_ncp_property, get_face_env, set_face_env, update_face_env, get_fin_envcol, set_fin_envcol
 from .layers import get_face_property, set_face_property, update_fin_envcol, set_rgb, get_rgb, update_fin_col, get_alpha_items
 from .layers import update_fin_env, update_rgb, update_no_envmapping, update_envmapping, remove_env_material
-from .operators import ImportRV, ExportRV, ExportExtension, RVIO_OT_ReadCarParameters, ButtonReExport
+from .operators import ImportRV, ExportRV, ExportExtension, RVIO_OT_ReadCarParameters
+from . import car_roles
+from . import object_animations
+from .car_alignment import ExportCarAlignment, ExportCarPlaceCursor
+from .car_export import ExportCar, ExportCarOverwrite
+from .ui.material_designer import MaterialDesigner, RVIO_PT_MaterialDesigner
 from .operators import SetFaceTextureNumber, MFileExtension, TexturePrefixPrompt, SetFaceTextureDropdown, SetLevelTexturePrefix
 from .operators import ButtonRenameAllObjects, SelectByName, SelectByData, MaterialAssignmentAuto, MaterialAssignment, MaterialAssignmentImportExport
 from .operators import TextureAssigner, SetInstanceProperty, RemoveInstanceProperty, ImportInstanceNCP, TexturesSave, TexturesRename, ClearExtraAssignments
 from .operators import CopyAerialParams, AxleMessageBox, ConfirmLoadOriginalAxle, CopyAndRemoveAxles, SpringMessageBox, ConfirmLoadOriginalSpring
 from .operators import CopyAndRemoveSprings, PinMessageBox, ConfirmLoadOriginalPin, CopyAndRemovePins, CopyWheelParams, CreateVisibox, AlignCarRevolt
-from .operators import ButtonZoneHide, AddTrackZone, ReverseTrackZone, AddAINode, AddPosNode, ConnectPosPathToTarget, ConnectAINodesByName, ConnectAIPathToTarget
+from .operators import ButtonZoneHide, AddTrackZone, ShiftTrackZoneIDs, ReverseTrackZone, AddAINode, AddPosNode, ReversePosNodes
+from .operators import ConnectPosPathToTarget, ConnectAINodesByName, ConnectAIPathToTarget
 from .operators import DisconnectAIPathSelected, NormalizeAINodeOrigins, GenerateAINodesFromTrackZones, GeneratePosNodesFromTrackZones, AutomateAIOvertakeLine
 from .operators import MarkAISelectedPathStart, MarkAISelectedPathEnd, GenerateAINodesToSelected, RenameAINodesRawOrder, RenameAINodesSlot2Order
 from .operators import RenameAINodesSlot0Order, ReverseAINodes, ToggleAINodeVisibility, TogglePosNodeVisibility, ButtonTriggerHide, CreateTrigger, MarkAsModel, CreateFobObject
@@ -133,6 +141,7 @@ from .tools import (
     _update_ai_start_node,
     _update_ai_wall_flags,
     ai_route_visual_change_handler,
+    schedule_ai_handle_cleanup,
     edit_object_change_handler,
     pos_route_visual_change_handler,
     get_high_flag,
@@ -163,8 +172,8 @@ _registered_fob_range_props = []
 bl_info = {
 "name": "Re-Volt",
 "author": "Marvin Thiel & Theman",
-"version": (20, 26, 36),
-"blender": (5, 1, 2),
+"version": (20, 26, 62),
+"blender": (5, 3, 1),
 "location": "File > Import-Export",
 "description": "Import and export Re-Volt file formats.",
 "wiki_url": "https://www.breathingstatue.com/blender-plugin",
@@ -180,6 +189,7 @@ def menu_func_import(self, context):
 
 def menu_func_export(self, context):
     self.layout.operator(ExportExtension.bl_idname, text="Re-Volt")
+    self.layout.operator(ExportCar.bl_idname, text="Re-Volt Car")
 
 
 def register():
@@ -374,6 +384,21 @@ def register():
         description = "Only exports the selected objects"
     )
     
+    bpy.types.Scene.ncp_thicken_thin_walls = bpy.props.BoolProperty(
+        name="Thicken Thin Walls",
+        default=True,
+        description="Thicken exposed walls and smooth collision boundaries between adjoining panels in the exported NCP"
+    )
+
+    bpy.types.Scene.ncp_wall_thickness = bpy.props.IntProperty(
+        name="Wall Thickness",
+        description="Depth added behind thin walls, in Re-Volt units (100 units = 1 Blender unit)",
+        default=50,
+        min=1,
+        max=200,
+        soft_max=100
+    )
+
     bpy.types.Scene.ncp_export_collgrid = bpy.props.BoolProperty(
         name = "Export Collision Grid (.w)",
         default = True,
@@ -468,6 +493,13 @@ def register():
         max=7
     )
     
+    bpy.types.Scene.shadow_density = bpy.props.FloatProperty(
+        name="Shadow Density", description="Higher values make the shadow darker in-game",
+        default=0.82, min=0.0, max=1.0, subtype='FACTOR')
+    bpy.types.Scene.shadow_edge_softness = bpy.props.FloatProperty(
+        name="Edge Softness", description="Blur radius in output pixels; supersampling smooths edges even at zero",
+        default=1.25, min=0.0, max=5.0)
+
     bpy.types.Scene.shadow_table = bpy.props.StringProperty(
         name = "Shadowtable",
         default = "",
@@ -790,13 +822,6 @@ def register():
         update=update_face_env
     )
     
-    bpy.types.Mesh.face_ncp_double = bpy.props.BoolProperty(
-        name = "Double-sided",
-        description="Enables double-sided collision",
-        get=lambda self: bool(get_face_ncp_property(self, NCP_DOUBLE)),
-        set=lambda self, value: set_face_ncp_property(self, value, NCP_DOUBLE)
-    )
-    
     bpy.types.Mesh.face_ncp_object_only = bpy.props.BoolProperty(
         name = "Object Only",
         description="Enable collision for objects only (ignores camera)",
@@ -981,6 +1006,12 @@ def register():
         description="Default width for newly created or generated AI node pairs",
         default=2.0,
         min=0.01
+    )
+
+    bpy.types.Scene.ai_nodes_use_fin = bpy.props.BoolProperty(
+        name="Include FIN Collision",
+        description="Read matching FIN instance collision beside the level NCP for route automation when instance NCPs are not in the scene",
+        default=True
     )
 
     bpy.types.Scene.ai_nodes_closed_loop = bpy.props.BoolProperty(
@@ -1246,6 +1277,15 @@ def register():
         min=0.0
     )
 
+    bpy.types.Scene.pos_nodes_route_source = bpy.props.EnumProperty(
+        name="Route Source",
+        items=[
+            ("AUTO", "AI + Collision", "Follow connected primary AI nodes on nearby NCP floor, falling back to selected track zones"),
+            ("AI", "AI Racing Line", "Use the connected primary racing line without collision correction"),
+            ("ZONES", "Track Zones + Collision", "Use only selected track zones and NCP collision"),
+        ],
+        default="AUTO",
+    )
     bpy.types.Scene.pos_nodes_auto_spacing = bpy.props.FloatProperty(
         name="Auto Spacing",
         description="Automated position node density: 2 matches AI node frequency, 1 is about 20% fewer, 3 is about 20% more",
@@ -1345,6 +1385,8 @@ def register():
     bpy.types.Object.flag_low = bpy.props.IntProperty(
         name="Low Flag",
         description="Low Flag value for the trigger",
+        get=get_low_flag,
+        set=set_low_flag,
         default=0,
         min=0,
         max=1023
@@ -1368,8 +1410,6 @@ def register():
         max=1023
     )
     
-    bpy.types.Scene.copied_trigger_properties = bpy.props.PointerProperty(type=bpy.types.PropertyGroup)
-
     bpy.types.Object.is_fob_object = bpy.props.BoolProperty(
         name="Is FOB Object",
         description="Marks this object as a FOB object",
@@ -1438,9 +1478,10 @@ def register():
     )
     
     bpy.types.Scene.level_texture_base = bpy.props.StringProperty(
-        name="Level Texture Base",
-        description="Prefix used for level textures, like 'box', 'arena', etc.",
-        default=""
+        name="Track / Texture Base",
+        description="Shared track prefix for material tools, instances and level-textured models. Clear to reset",
+        get=lambda self: self.get('level_texture_base', ''),
+        set=common.set_shared_texture_base
     )
     
     bpy.types.Scene.default_texture_name = StringProperty(name="Default Texture Name")
@@ -1449,7 +1490,7 @@ def register():
     
     bpy.types.Object.is_model = bpy.props.BoolProperty(
         name="Is Model (.m)",
-        description="Marks the instance as referencing a .m (Model) file instead of .prm",
+        description="Marks this object as a standalone .m model",
         default=False
     )
     
@@ -1742,8 +1783,15 @@ def register():
         pass
     bpy.utils.register_class(ImportRV)
     bpy.utils.register_class(ExportRV)
+    makeitgood.register()
+    car_roles.register()
+    bpy.utils.register_class(ExportCarAlignment)
+    bpy.utils.register_class(ExportCarPlaceCursor)
+    bpy.utils.register_class(ExportCar)
+    bpy.utils.register_class(ExportCarOverwrite)
+    bpy.utils.register_class(MaterialDesigner)
+    bpy.utils.register_class(RVIO_PT_MaterialDesigner)
     bpy.utils.register_class(RVIO_OT_ReadCarParameters)
-    bpy.utils.register_class(ButtonReExport)
     bpy.utils.register_class(VertexAndAlphaLayer)
     bpy.utils.register_class(VertexColorRemove)
     bpy.utils.register_class(SetVertexColor)
@@ -1800,9 +1848,11 @@ def register():
     bpy.utils.register_class(TexAnimClearCurrentSlot)
     bpy.utils.register_class(ButtonZoneHide)
     bpy.utils.register_class(AddTrackZone)
+    bpy.utils.register_class(ShiftTrackZoneIDs)
     bpy.utils.register_class(ReverseTrackZone)
     bpy.utils.register_class(AddAINode)
     bpy.utils.register_class(AddPosNode)
+    bpy.utils.register_class(ReversePosNodes)
     bpy.utils.register_class(ConnectPosPathToTarget)
     bpy.utils.register_class(ConnectAINodesByName)
     bpy.utils.register_class(ConnectAIPathToTarget)
@@ -1860,14 +1910,25 @@ def register():
     legacy_converter.apply_patches()
     
     # UI and Handlers Registration
+    from . import model_settings
+    model_settings.register()
+    object_animations.register()
+    object_animations_ui.register()
     if edit_object_change_handler not in bpy.app.handlers.depsgraph_update_pre:
         bpy.app.handlers.depsgraph_update_pre.append(edit_object_change_handler)
     if ai_route_visual_change_handler not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(ai_route_visual_change_handler)
+    if schedule_ai_handle_cleanup not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(schedule_ai_handle_cleanup)
+    schedule_ai_handle_cleanup()
     if pos_route_visual_change_handler not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(pos_route_visual_change_handler)
 
 def unregister():
+    from . import model_settings
+    object_animations_ui.unregister()
+    object_animations.unregister()
+    model_settings.unregister()
     
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
     bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
@@ -1877,6 +1938,10 @@ def unregister():
         bpy.app.handlers.depsgraph_update_pre.remove(edit_object_change_handler)
     if ai_route_visual_change_handler in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(ai_route_visual_change_handler)
+    if schedule_ai_handle_cleanup in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(schedule_ai_handle_cleanup)
+    if bpy.app.timers.is_registered(fan_in.cleanup_deleted_ai_handles):
+        bpy.app.timers.unregister(fan_in.cleanup_deleted_ai_handles)
     if pos_route_visual_change_handler in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(pos_route_visual_change_handler)
      
@@ -1893,6 +1958,7 @@ def unregister():
     bpy.utils.unregister_class(RVIO_PT_RevoltFacePropertiesPanel)
     
     # Unregister Operators
+    makeitgood.unregister()
     bpy.utils.unregister_class(ToggleLightVisibility)
     bpy.utils.unregister_class(DuplicateLight)
     bpy.utils.unregister_class(CreateLight)
@@ -1931,9 +1997,11 @@ def unregister():
     bpy.utils.unregister_class(ConnectAIPathToTarget)
     bpy.utils.unregister_class(ConnectAINodesByName)
     bpy.utils.unregister_class(ConnectPosPathToTarget)
+    bpy.utils.unregister_class(ReversePosNodes)
     bpy.utils.unregister_class(AddPosNode)
     bpy.utils.unregister_class(AddAINode)
     bpy.utils.unregister_class(ReverseTrackZone)
+    bpy.utils.unregister_class(ShiftTrackZoneIDs)
     bpy.utils.unregister_class(AddTrackZone)
     bpy.utils.unregister_class(ButtonZoneHide)
     bpy.utils.unregister_class(TexAnimClearCurrentSlot)
@@ -1990,9 +2058,15 @@ def unregister():
     bpy.utils.unregister_class(VertexAndAlphaLayer)
     bpy.utils.unregister_class(VertexColorRemove)
     bpy.utils.unregister_class(SetVertexColor)
-    bpy.utils.unregister_class(ButtonReExport)
     bpy.utils.unregister_class(RVIO_OT_ReadCarParameters)
     bpy.utils.unregister_class(ExportRV)
+    bpy.utils.unregister_class(ExportCarOverwrite)
+    bpy.utils.unregister_class(RVIO_PT_MaterialDesigner)
+    bpy.utils.unregister_class(MaterialDesigner)
+    bpy.utils.unregister_class(ExportCar)
+    car_roles.unregister()
+    bpy.utils.unregister_class(ExportCarPlaceCursor)
+    bpy.utils.unregister_class(ExportCarAlignment)
     bpy.utils.unregister_class(ImportRV)
     bpy.utils.unregister_class(DialogOperator)
 
@@ -2055,7 +2129,6 @@ def unregister():
     del bpy.types.Object.fob_subtype_1
     del bpy.types.Object.fob_type
     del bpy.types.Object.is_fob_object
-    del bpy.types.Scene.copied_trigger_properties
     del bpy.types.Object.low_flag_slider
     del bpy.types.Object.flag_high
     del bpy.types.Object.flag_low
@@ -2101,6 +2174,7 @@ def unregister():
     del bpy.types.Object.is_pos_node
     del bpy.types.Scene.pos_nodes_split_route
     del bpy.types.Scene.pos_nodes_auto_spacing
+    del bpy.types.Scene.pos_nodes_route_source
     del bpy.types.Scene.pos_nodes_total_dist
     del bpy.types.Scene.pos_nodes_start_node
 
@@ -2112,6 +2186,7 @@ def unregister():
     del bpy.types.Scene.ai_nodes_default_property
     del bpy.types.Scene.ai_nodes_connect_to_selected
     del bpy.types.Scene.ai_nodes_closed_loop
+    del bpy.types.Scene.ai_nodes_use_fin
     del bpy.types.Scene.ai_nodes_lane_width
     del bpy.types.Scene.ai_nodes_start_factor
     del bpy.types.Scene.ai_nodes_header_flags
@@ -2141,7 +2216,6 @@ def unregister():
     del bpy.types.Mesh.face_ncp_non_planar
     del bpy.types.Mesh.face_ncp_camera_only
     del bpy.types.Mesh.face_ncp_object_only
-    del bpy.types.Mesh.face_ncp_double
     del bpy.types.Mesh.face_env
     del bpy.types.Mesh.face_skip
     del bpy.types.Mesh.face_cloth
@@ -2175,6 +2249,8 @@ def unregister():
     del bpy.types.Scene.ta_max_slots
     del bpy.types.Scene.texture_animations
     del bpy.types.Scene.shadow_table
+    del bpy.types.Scene.shadow_density
+    del bpy.types.Scene.shadow_edge_softness
     del bpy.types.Scene.shadow_resolution
     del bpy.types.Scene.shadow_quality
     del bpy.types.Object.ignore_ncp
@@ -2184,6 +2260,8 @@ def unregister():
     del bpy.types.Scene.last_exported_format
     del bpy.types.Scene.last_exported_filepath    
     del bpy.types.Scene.ncp_export_selected
+    del bpy.types.Scene.ncp_thicken_thin_walls
+    del bpy.types.Scene.ncp_wall_thickness
     del bpy.types.Scene.ncp_export_collgrid
     del bpy.types.Scene.ncp_collgrid_size
     del bpy.types.Object.is_mirror_plane

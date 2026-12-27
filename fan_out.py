@@ -8,6 +8,7 @@ from mathutils import Vector as BlenderVector
 
 from . import rvstruct
 from .common import to_revolt_coord
+from .fan_in import ai_wall_flags
 
 
 def _get_ai_objects(scene):
@@ -75,20 +76,7 @@ def _node_from_object(obj):
     node.property_type = int(getattr(obj, "ai_property_type", obj.get("ai_property_type", obj.get("ai_flags", 0) & 0xFF)))
     node.start_node = bool(getattr(obj, "ai_start_node", obj.get("ai_start_node", False)))
     raw_flags = int(getattr(obj, "ai_flags", obj.get("ai_flags", 0)))
-    left_wall_flags = int(getattr(
-        obj,
-        "ai_left_wall_flags",
-        obj.get("ai_left_wall_flags", 0x03 if getattr(obj, "ai_left_wall", obj.get("ai_left_wall", False)) else 0),
-    ))
-    right_wall_flags = int(getattr(
-        obj,
-        "ai_right_wall_flags",
-        obj.get("ai_right_wall_flags", 0x03 if getattr(obj, "ai_right_wall", obj.get("ai_right_wall", False)) else 0),
-    ))
-    if hasattr(obj, "ai_left_wall"):
-        left_wall_flags = 0x03 if obj.ai_left_wall else 0
-    if hasattr(obj, "ai_right_wall"):
-        right_wall_flags = 0x03 if obj.ai_right_wall else 0
+    left_wall_flags, right_wall_flags = ai_wall_flags(obj)
     node.left_wall_flags = left_wall_flags
     node.right_wall_flags = right_wall_flags
     node.flags = (

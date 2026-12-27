@@ -7,6 +7,7 @@ Used to import entire cars and getting texture paths for models.
 """
 
 import os
+import io
 import bpy
 from . import common
 
@@ -193,15 +194,11 @@ def read_number_list(fd):
     nlist = nlist.strip()
 
 
-    if "," in nlist:
-        nlist = [int(x) for x in nlist.split(",")]
-    elif "-" in nlist:
-        nlist = [int(x) for x in nlist.split("-")]
-        nlist = list(range(nlist[0], nlist[1]))
-    else:
-        nlist = [int(x) for x in nlist]
-
-    return nlist
+    indices = []
+    for item in nlist.split(','):
+        bounds = [int(value.strip()) for value in item.split('-')]
+        indices.extend(range(bounds[0], bounds[-1] + 1))
+    return indices
 
 def read_struct(fd):
     """ Reads a regular structure block encased by {} """
@@ -418,6 +415,14 @@ dispatcher = {
 
 def read_parameters(filepath):
     print("Reading {}...".format(filepath))
-    with open(filepath) as fd:
-        parameters = read_struct(fd)
-        return parameters
+    return read_struct(io.StringIO(read_parameter_text(filepath)))
+
+
+def read_parameter_text(filepath):
+    with open(filepath, 'rb') as source:
+        data = source.read()
+    try:
+        text = data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        text = data.decode('cp1252')
+    return text.replace('\r\n', '\n').replace('\r', '\n')

@@ -46,7 +46,6 @@ FACE_CLOTH =        4096    # 0x1000
 FACE_SKIP =         8192    # 0x2000
 
 NCP_QUAD =          1
-NCP_DOUBLE =        2
 NCP_OBJECT_ONLY =   4
 NCP_CAMERA_ONLY =   8
 NCP_NON_PLANAR =    16
@@ -63,7 +62,6 @@ FIN_NO_OBJECT_COLLISION = 32
 FIN_NO_CAMERA_COLLISION = 64
 
 NCP_PROP_MASK = (
-	NCP_DOUBLE |
 	NCP_OBJECT_ONLY |
 	NCP_CAMERA_ONLY |
 	NCP_NON_PLANAR |
@@ -98,7 +96,6 @@ FACE_PROPS = [
 
 NCP_PROPS = [
 	NCP_QUAD,
-	NCP_DOUBLE,
 	NCP_OBJECT_ONLY,
 	NCP_CAMERA_ONLY,
 	NCP_NON_PLANAR,
@@ -271,6 +268,7 @@ FORMAT_VIS = 13
 FORMAT_W = 14
 FORMAT_M = 15
 FORMAT_FLD = 16
+FORMAT_OBJECT_ANIMATION = 17
 
 FORMATS = {
 	FORMAT_BMP: "Bitmap (.bm*)",
@@ -289,7 +287,8 @@ FORMATS = {
 	FORMAT_VIS: "Visiboxes (.vis)",
 	FORMAT_W:   "World (.w)",
 	FORMAT_M:   "Model (.m)",
-	FORMAT_FLD: "Force Fields (.fld)"
+	FORMAT_FLD: "Force Fields (.fld)",
+	FORMAT_OBJECT_ANIMATION: "RVGL Object Animations (custom_animations.txt)"
 }
 
 
@@ -319,6 +318,8 @@ def to_blender_scale(num):
 	return num * SCALE
 
 def apply_fob_range_scale(obj):
+    if obj.get("rv_mig_mesh"):
+        return  # Range settings must not resize a user-supplied mesh.
     try:
         obj_type = int(obj.get("fob_type", getattr(obj, "fob_type", -1)))
     except (TypeError, ValueError):
@@ -425,35 +426,38 @@ def reverse_quad(quad, tri=False):
 		return quad[::-1]
 	
 def texture_to_int(string, prefix=""):
-    """Converts a texture filename to texture index, assuming suffixes like a, b, ..., z, aa, ba, ..., ab, bb..."""
-    if not string:
+    """Use the same bounded page mapping as the texture editing tools."""
+    prefix = prefix or get_scene_value(bpy.context.scene, 'level_texture_base', '')
+    return texture_page_from_name(string, prefix)
+
+
+def texture_page_from_name(name, prefix=""):
+    """Parse an explicit texture page without guessing from arbitrary names."""
+    name = (name or "").replace("\\", "/").rsplit("/", 1)[-1].lower().strip()
+    # Blender appends .001 etc. after the extension for duplicate datablocks.
+    name = re.sub(r"\.\d{3,}$", "", name)
+    name = re.sub(r'_texvc$', '', name)
+    name = os.path.splitext(name)[0] if "." in name else name
+    name = re.sub(r"\.\d{3,}$", "", name)
+    prefix = prefix.strip().lower()
+
+    # Numbered exports and bare page names remain valid with a track prefix set.
+    if name.isascii() and name.isdigit():
+        index = int(name)
+        return index if index < TEX_PAGES_MAX else -1
+    if name == "car":
+        return 0
+    suffix = name[len(prefix):] if prefix and name.startswith(prefix) else name
+    if suffix.isascii() and suffix.isdigit():
+        index = int(suffix)
+        return index if index < TEX_PAGES_MAX else -1
+    if not re.fullmatch(r"[a-z]{1,2}", suffix):
         return -1
+    index = ord(suffix[0]) - ord('a')
+    if len(suffix) == 2:
+        index += (ord(suffix[1]) - ord('a') + 1) * 26
+    return index if index < TEX_PAGES_MAX else -1
 
-    name = string.lower().split(".")[0]
-
-    if "car" in name:
-        return 0
-
-    if not prefix:
-        prefix = get_scene_value(bpy.context.scene, "level_texture_base", "")
-
-    if prefix and name.startswith(prefix.lower()):
-        suffix = name[len(prefix):]
-    else:
-        match = re.search(r'([a-z]{1,2})$', name)
-        suffix = match.group(1) if match else ""
-
-    if suffix == "":
-        return 0
-
-    if len(suffix) == 1:
-        return ord(suffix[0]) - ord('a')
-    elif len(suffix) == 2:
-        major = ord(suffix[0]) - ord('a')
-        minor = ord(suffix[1]) - ord('a')
-        return (minor + 1) * 26 + major
-
-    return -1
 
 def int_to_texture(tex_num, name=""):
     """Converts integer texture index to string suffix, following: a, b, ..., z, aa, ba, ..., ab, bb..."""
@@ -464,6 +468,52 @@ def int_to_texture(tex_num, name=""):
         minor = tex_num // 26 - 1
         suffix = chr(97 + major) + chr(97 + minor)
     return name + suffix + ".bmp"
+
+
+def texture_page_from_material(material, prefix=''):
+    if material is None:
+        return -1
+    images = [node.image for node in material.node_tree.nodes
+              if node.type == 'TEX_IMAGE' and node.image] if material.use_nodes and material.node_tree else []
+    names = [material.name] + [image.name for image in images] + [image.filepath for image in images]
+    return next((page for name in names if (page := texture_page_from_name(name, prefix)) >= 0), -1)
+
+
+def is_tex_vc_material(material):
+    """Recognize renamed legacy Tex+VC shaders as well as named variants."""
+    if material is None or isinstance(material, str):
+        return False
+    name = re.sub(r'\.\d{3,}$', '', material.name)
+    if name.lower().endswith('_texvc'):
+        return True
+    if not material.use_nodes or not material.node_tree:
+        return False
+    # Follow the active surface graph so unused Col/image nodes don't cause
+    # ordinary texture materials to be renamed as Tex+VC.
+    pending = [link.from_node for node in material.node_tree.nodes
+               if node.type == 'OUTPUT_MATERIAL' and node.is_active_output
+               for link in node.inputs['Surface'].links]
+    seen = set()
+    has_texture = has_colour = False
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        has_texture |= node.type == 'TEX_IMAGE' and node.image is not None
+        has_colour |= ((node.type == 'ATTRIBUTE' and node.attribute_name == 'Col') or
+                       (node.type == 'VERTEX_COLOR' and node.layer_name == 'Col'))
+        pending.extend(link.from_node for socket in node.inputs for link in socket.links)
+    return bool(has_texture and has_colour)
+
+
+def texture_material_name(material, texture_name):
+    """Keep the shader role separate from the texture's disk filename."""
+    if not is_tex_vc_material(material):
+        return texture_name
+    name = re.sub(r'\.\d{3,}$', '', texture_name)
+    base, ext = os.path.splitext(name)
+    return (base if ext else name) + '_TexVC'
 
 def create_material(name, diffuse, alpha):
 	""" Creates a material, mostly used for debugging objects """
@@ -688,7 +738,7 @@ def get_car_texture_path(filepath, tex_num, scene):
 
 	return None, None
 
-def get_world_texture_path(filepath, tex_num, scene):
+def get_world_texture_path(filepath, tex_num, scene, texture_base=None):
     if tex_num < 0 or tex_num >= 64:
         print(f"Invalid texture number: {tex_num}")
         return None
@@ -696,7 +746,7 @@ def get_world_texture_path(filepath, tex_num, scene):
     suffix = int_to_texture(tex_num, "")[:-4]
 
     level_folder = os.path.dirname(filepath)
-    level_base = get_scene_value(scene, "level_texture_base", os.path.basename(level_folder).lower())
+    level_base = texture_base or get_scene_value(scene, "level_texture_base", os.path.basename(level_folder).lower())
     texture_name = f"{level_base}{suffix}.bmp"
 
     full_path = os.path.join(level_folder, texture_name)
@@ -706,51 +756,13 @@ def get_world_texture_path(filepath, tex_num, scene):
     print(f"[Texture Not Found] {texture_name}")
     return None
 
-def get_model_texture_path(filepath, tex_index, scene, model_name):
-    if tex_index == -1:
-        print(f"[Info] Texture index -1 for model '{model_name}', assuming no texture (vertex colors only).")
+def get_model_texture_path(filepath, tex_index, scene, model_name, texture_settings=None):
+    from . import model_settings
+    config = texture_settings or model_settings.legacy_settings(scene, [model_name])
+    if config is None:
         return None
+    return model_settings.texture_path(config, scene, tex_index, filepath)
 
-    if tex_index < 0 or tex_index >= 64:
-        print(f"[Error] Invalid texture index: {tex_index}")
-        return None
-
-    if not model_name:
-        print("[Error] get_model_texture_path called without model_name.")
-        return None
-
-    mode = None
-    base = ""
-    folder = ""
-
-    for i in range(MAX_MODEL_SLOTS):
-        if get_scene_value(scene, f"m_model_name_{i}", "").lower() == model_name.lower():
-            mode = get_scene_value(scene, f"m_texture_mode_{i}", "VERTEX_COLOR")
-            path = get_scene_value(scene, f"m_texture_path_{i}", "")
-
-            if mode == "LEVEL_TEXTURES":
-                base = os.path.basename(path.rstrip("/\\"))
-                folder = path
-            elif mode == "TEXTURE_NAME":
-                base = os.path.splitext(os.path.basename(path))[0]
-                folder = os.path.dirname(path)
-            else:  # VERTEX_COLOR
-                return None
-            break
-    else:
-        print(f"[Error] No texture settings found for model '{model_name}'.")
-        return None
-
-    # Apply correct suffix logic
-    suffix = int_to_texture(tex_index, "")[:-4]  # remove ".bmp"
-    texture_name = f"{base}.bmp" if mode == "TEXTURE_NAME" else f"{base}{suffix}.bmp"
-
-    full_path = os.path.join(folder, texture_name)
-    if os.path.isfile(full_path):
-        return full_path
-
-    print(f"[Texture Not Found] {texture_name} in {folder}")
-    return None
 
 def get_format(fstr):
     """
@@ -766,6 +778,8 @@ def get_format(fstr):
 
     if ext.startswith("bm"):
         return FORMAT_BMP
+    elif os.path.basename(fstr) == "custom_animations.txt":
+        return FORMAT_OBJECT_ANIMATION
     elif ext == "txt":
         return FORMAT_CAR
     elif ext == "fin":
@@ -845,6 +859,38 @@ def set_scene_value(scene, name, value):
         setattr(scene, name, value)
     else:
         scene[name] = value
+
+
+def set_shared_texture_base(scene, value):
+    """Single scene memory; keep matching legacy prefix copies in sync."""
+    old = scene.get('level_texture_base', '')
+    value = value.strip().lower()
+    scene['level_texture_base'] = value
+    if value == old:
+        return
+    for obj in scene.objects:
+        for key in ('fin_texture_base', 'rv_material_base'):
+            if key in obj and str(obj[key]).strip().lower() == old and not is_shared_car_object(obj):
+                obj[key] = value
+    for i in range(MAX_MODEL_SLOTS):
+        if get_scene_value(scene, f'm_texture_mode_{i}', '') == 'LEVEL_TEXTURES':
+            key = f'm_texture_path_{i}'
+            if get_scene_value(scene, key, '') == old:
+                set_scene_value(scene, key, value)
+
+
+def is_shared_car_object(obj):
+    from .car_parts import is_car_part
+    return is_car_part(obj)
+
+
+def object_texture_base(obj, scene):
+    """Texture namespace is independent of the Blender object's display name."""
+    if getattr(obj, 'is_model', False):
+        from . import model_settings
+        return model_settings.binding(obj, scene)[1]
+    return str(obj.get('fin_texture_base') or obj.get('rv_material_base') or
+               get_scene_value(scene, 'level_texture_base', '')).strip().lower()
 
 
 def set_level_texture_base_from_filepath(scene, filepath):

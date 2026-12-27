@@ -16,6 +16,7 @@ if "bpy" in locals():
 
 import os
 import bpy
+from . import makeitgood
 import bmesh
 import struct
 from mathutils import Vector
@@ -63,6 +64,8 @@ def create_split_mesh(original_mesh, face_indices, original_obj_name, created_ob
     texnum_layer = split_bm.faces.layers.int.new("Texture Number") if texnum_src else None
     type_src = original_bm.faces.layers.int.get("Type")
     type_layer = split_bm.faces.layers.int.new("Type") if type_src else None
+    anim_slot_src = original_bm.faces.layers.int.get('Anim Slot')
+    anim_slot_layer = split_bm.faces.layers.int.new('Anim Slot') if anim_slot_src else None
 
     # Custom properties layers
     custom_props_layers = {}
@@ -137,6 +140,7 @@ def create_split_mesh(original_mesh, face_indices, original_obj_name, created_ob
             setattr(new_obj, prop, getattr(original_mesh, prop))
 
     split_bm.free()
+    original_bm.free()
     return new_obj
 
 def calculate_bounding_box(mesh):
@@ -217,14 +221,16 @@ def export_split_world(filepath, scene, split_size_faces):
     split_meshes_list = []
     scene = bpy.context.scene
 
-    for obj in scene.objects:
-        if obj.type == 'MESH' and not obj.hide_render and '_split_' not in obj.name:
+    for obj in list(scene.objects):
+        if obj_conditions(obj) and not obj.hide_render:
             if not obj.data or len(obj.data.vertices) == 0:
                 continue
             face_batches = simple_split_mesh_by_grid(obj, split_size_faces)
             for batch in face_batches:
                 new_obj = create_split_mesh(obj.data, batch, f"{obj.name}_split", created_objects)
                 if new_obj:
+                    for key in obj.keys():
+                        new_obj[key] = obj[key]
                     split_meshes_list.append(new_obj)
 
     if not split_meshes_list:
@@ -299,23 +305,28 @@ def obj_conditions(obj):
         return False
 
     # Skip special helper objects
-    return not any(obj.get(attr) for attr in [
+    return not makeitgood.is_helper(obj) and not any(obj.get(attr) for attr in [
         "is_instance", "is_cube", "is_bcube", "is_bbox",
-        "is_mirror_plane", "is_hull_sphere", "is_hull_convex", "is_track_zone"
+        "is_mirror_plane", "is_hull_sphere", "is_hull_convex"
     ])
 
 def export_file(filepath, scene):
     split_size_faces = getattr(scene, 'split_size_faces', 100) * 2
     
-    # Ensure we're in object mode before any operations
-    bpy.ops.object.mode_set(mode='OBJECT')
+    # World export does not require an active object. Blender is already in
+    # Object mode when none is active, and mode_set would fail its poll then.
+    if bpy.context.object is not None and bpy.context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
 
     # Get all mesh objects in the scene
-    mesh_objects = [obj for obj in scene.objects if obj.type == 'MESH']
+    mesh_objects = [obj for obj in scene.objects if obj_conditions(obj)]
+    if not get_scene_value(scene, 'level_texture_base', ''):
+        set_level_texture_base_from_filepath(scene, filepath)
+    for obj in mesh_objects:
+        obj['rv_material_target'] = 'W'
+        obj.is_car_part = False
 
-    # Run batch material assignment for both COL and UV_TEX
-    fast_batch_assign_materials(mesh_objects, 'COL')
-    fast_batch_assign_materials(mesh_objects, 'UV_TEX')
+    # Read existing face layers/materials without changing viewport shaders.
 
     # Proceed with export if everything is okay
     if getattr(scene, 'export_worldcut', False):
