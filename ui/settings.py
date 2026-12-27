@@ -37,6 +37,9 @@ class RVIO_PT_RevoltSettingsPanel(bpy.types.Panel):
         # NCP Export settings
         layout.label(text="Export Collision (.ncp):")
         layout.prop(scene, "ncp_export_selected", text="ncp_export_selected")
+        layout.prop(scene, "ncp_thicken_thin_walls")
+        if scene.ncp_thicken_thin_walls:
+            layout.prop(scene, "ncp_wall_thickness")
         layout.prop(scene, "ncp_export_collgrid", text="ncp_export_collgrid")
         layout.prop(scene, "ncp_collgrid_size", text="ncp_collgrid_size")
 

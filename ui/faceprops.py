@@ -61,7 +61,6 @@ class RVIO_PT_RevoltFacePropertiesPanel(bpy.types.Panel):
             box.label(text="NCP Properties:")
             col = box.column(align=True)
             col.enabled = has_selection
-            col.prop(mesh, "face_ncp_double", text="Double sided NCP")
             col.prop(mesh, "face_ncp_no_skid", text="No Skid Marks")
             col.prop(mesh, "face_ncp_oil", text="Oil")
             col.prop(mesh, "face_ncp_non_planar", text="Non-Planar")

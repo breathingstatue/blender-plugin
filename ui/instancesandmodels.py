@@ -10,10 +10,14 @@ class RVIO_PT_RevoltInstancesPanel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         obj = context.object
+        if obj is None:
+            return
+        layout.prop(context.scene, 'level_texture_base', text='Track / Texture Base')
 
         box = layout.box()
         box.label(text="Instance Properties:")
         col = box.column(align=True)
+        col.operator_context = 'INVOKE_DEFAULT'
 
         instance_count = sum(
             1
@@ -24,6 +28,7 @@ class RVIO_PT_RevoltInstancesPanel(bpy.types.Panel):
         col.operator("instances.set_instance_property", text="Mark as Instance")
         col.operator("instances.rem_instance_property", text="Remove Instance Property")
         if obj and getattr(obj, "is_instance", False):
+            col.prop(obj, 'rv_model_filename')
             col.prop(obj, "fin_env", text="EnvMap")
             if obj.mode == 'EDIT':
                 if getattr(obj, "fin_env", False):
@@ -55,5 +60,20 @@ class RVIO_PT_RevoltInstancesPanel(bpy.types.Panel):
         model_box = layout.box()
         model_box.label(text="Model Properties:")
         model_col = model_box.column(align=True)
-        model_col.operator("object.mark_as_model", text="Mark/Unmark as .m Model")
-        model_col.prop(obj, "is_model", text="Is Model (.m)")
+        model_col.operator_context = 'INVOKE_DEFAULT'
+        if obj.is_model:
+            model_col.operator('object.mark_as_model', text='Edit Model Settings')
+            row = model_col.row()
+            row.operator_context = 'EXEC_DEFAULT'
+            row.operator('object.mark_as_model', text='Unmark Model').remove = True
+            model_col.prop(obj, 'rv_model_filename')
+            model_col.prop(obj, 'rv_texture_source')
+            if obj.rv_texture_source == 'LEVEL_TEXTURES':
+                model_col.prop(obj, 'rv_texture_folder')
+                model_col.prop(obj, 'rv_texture_prefix')
+            elif obj.rv_texture_source == 'TEXTURE_NAME':
+                model_col.prop(obj, 'rv_texture_file')
+            elif obj.rv_texture_source == 'UNSET':
+                model_col.label(text='Choose a texture source to resolve this model.', icon='ERROR')
+        else:
+            model_col.operator('object.mark_as_model', text='Mark as .m Model')

@@ -19,6 +19,9 @@ class RVIO_PT_VertexPanel(bpy.types.Panel):
         layout = self.layout
         scene = context.scene
         obj = context.object
+        if obj is None or obj.type != 'MESH':
+            layout.label(text="Select a mesh to edit vertex colours.")
+            return
         
         if obj.mode == 'EDIT':
             box = layout.box()

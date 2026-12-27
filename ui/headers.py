@@ -16,8 +16,7 @@ class RVIO_PT_RevoltIOToolPanel(bpy.types.Panel):
         row = self.layout.row(align=True)
         row.operator("import_scene.revolt", text="Import", icon="IMPORT")
         row.operator("wm.select_default_texture", text="Export", icon="EXPORT")
-        row = self.layout.row(align=True)
-        row.operator("export_scene.revolt_redo", text="Re-Export", icon="FILE_REFRESH")
+        self.layout.operator("export_scene.revolt_car", text="Export Car", icon="EXPORT")
         self.layout.operator("instances.import_instance_ncp", text="Import Instance NCP", icon="IMPORT")
 
         box = self.layout.box()
@@ -36,10 +35,18 @@ class RVIO_PT_RevoltIOToolPanel(bpy.types.Panel):
         
         box = self.layout.box()
         box.label(text="Texture / Material Tools:")
+        box.prop(scene, "level_texture_base", text="Track name")
+        row = box.row()
+        row.operator_context = 'EXEC_DEFAULT'
+        row.operator("scene.prompt_texture_base", text="Reset Track Name", icon='X').reset = True
+        # These tools need invoke() for their prompts and file browsers.
+        box.operator_context = 'INVOKE_DEFAULT'
+        box.operator("object.revolt_material_designer", icon='MATERIAL')
         box.operator("helpers.textures_rename")
         box.operator("helpers.textures_save")
         box.operator("helpers.textures_load_from_disk", text="Load Textures From Disk", icon='IMAGE_DATA')
         col = box.column(align=True)
+        col.operator_context = 'INVOKE_DEFAULT'
         col.operator("mesh.set_face_texnum", text="Fix Texture Numbers")
         col = box.column(align=True)
         col.operator("mesh.clear_extra_assignments", text="Clear Extra Material Slots")

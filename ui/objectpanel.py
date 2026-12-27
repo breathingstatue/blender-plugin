@@ -1,6 +1,8 @@
 import bpy
 import bmesh
-from ..common import LOW_FLAG_OPTIONS, HIGH_FLAG_OPTIONS, to_revolt_scale
+from .. import makeitgood
+from ..pan_in import pos_connections
+from ..common import LOW_FLAG_OPTIONS, HIGH_FLAG_OPTIONS
 from ..fob_subtypes import OBJECT_TYPE_NAMES, OBJECT_SUBTYPE_DESCRIPTIONS, OBJECT_SUBTYPE_VALUES, fob_subtype_range_property_name
 from ..tools import get_high_flag_items
 from ..operators import *
@@ -65,11 +67,25 @@ class RVIO_PT_RevoltObjectPanel(bpy.types.Panel):
         obj = context.active_object
         scene = context.scene
 
-        if obj and obj.is_track_zone:
+        if obj and (obj.type == 'MESH' or makeitgood.kind_of(obj)):
+            box = layout.box()
+            box.label(text="MAKEITGOOD")
+            makeitgood.draw_clipboard(box, context)
+
+        if obj and obj.type == 'MESH':
+            car_box = layout.box()
+            car_box.label(text='Car Properties:')
+            car_box.prop(scene, 'rv_car_project')
+            car_box.prop(obj, 'is_car_part')
+            if scene.rv_car_project or obj.is_car_part or obj.get('rv_car_role'):
+                car_box.prop(obj, 'rv_car_part_role', text='Part:')
+
+        if obj and makeitgood.has_flag(obj, "is_track_zone"):
             tz_box = layout.box()
             tz_box.label(text="Track Zone Properties")
             tz_col = tz_box.column(align=True)
             tz_col.prop(obj, "track_zone_id", text="Track Zone ID", slider=True)
+            tz_col.operator("object.shift_track_zone_ids", icon="SORT_ASC", text="Shift Zone IDs…")
             tz_col.operator("object.duplicate_track_zone", text="Duplicate Track Zone", icon="DUPLICATE")
 
         if obj and (getattr(obj, "is_ai_node", False) or obj.get("is_ai_node")):
@@ -100,14 +116,19 @@ class RVIO_PT_RevoltObjectPanel(bpy.types.Panel):
             ai_tools.operator("scene.connect_ai_path_to_target", icon="CON_TRACKTO", text="Connect Selected")
             ai_tools.operator("scene.connect_ai_nodes_by_name", icon="LINKED", text="Connect by Name")
             ai_tools.operator("scene.disconnect_ai_path_selected", icon="UNLINKED", text="Disconnect Selected")
-            ai_col.operator("object.reverse_ai_nodes", icon='ARROW_LEFTRIGHT', text="Reverse Nodes")
+            ai_col.operator("object.reverse_ai_nodes", icon='ARROW_LEFTRIGHT')
             ai_col.operator("object.toggle_ai_node_visibility", icon="HIDE_OFF")
 
         if obj and (getattr(obj, "is_pos_node", False) or obj.get("is_pos_node")):
             pos_box = layout.box()
             pos_box.label(text="Pos Node Properties")
             pos_col = pos_box.column(align=True)
+            previous = pos_connections(obj, "pos_prev_nodes")
+            following = pos_connections(obj, "pos_next_nodes")
+            pos_col.label(text=f"From: {_connected_names(scene, previous, 'pos_node_index')}")
+            pos_col.label(text=f"To: {_connected_names(scene, following, 'pos_node_index')}")
             pos_col.operator("scene.connect_pos_path_to_target", icon="CON_TRACKTO", text="Connect Selected")
+            pos_col.operator("object.reverse_pos_nodes", icon="ARROW_LEFTRIGHT")
             if bool(getattr(obj, "pos_is_split_route", obj.get("pos_is_split_route", False))):
                 pos_col.label(text=f"Split From: {_node_name_for_index(scene, obj.pos_route_start_index, 'pos_node_index')}")
 
@@ -125,12 +146,8 @@ class RVIO_PT_RevoltObjectPanel(bpy.types.Panel):
             if obj.light_type in {"SPOT", "SPOT_NORMAL"}:
                 lcol.prop(obj, "light_cone", text="Cone")
             if obj.light_type == "SQUARE_SHADOW":
-                size = (
-                    to_revolt_scale(obj.scale.x),
-                    to_revolt_scale(obj.scale.y),
-                    to_revolt_scale(obj.scale.z),
-                )
-                lcol.label(text=f"Size (from scale): {size[0]:.1f} {size[1]:.1f} {size[2]:.1f}")
+                size = makeitgood.shadow_transform(obj)[2]
+                lcol.label(text=f"Half size   {size[0]:.1f}   {size[1]:.1f}   {size[2]:.1f}")
             lcol.operator("object.duplicate_light", text="Duplicate Light", icon="DUPLICATE")
 
         if obj and (getattr(obj, "is_force_field", False) or obj.get("is_force_field")):
@@ -152,12 +169,8 @@ class RVIO_PT_RevoltObjectPanel(bpy.types.Panel):
             else:
                 ff_col.prop(obj, "force_field_magnitude", text="Magnitude")
                 ff_col.prop(obj, "force_field_damping", text="Damping")
-            size = (
-                to_revolt_scale(obj.scale.x),
-                to_revolt_scale(obj.scale.y),
-                to_revolt_scale(obj.scale.z),
-            )
-            ff_col.label(text=f"Size (from scale): {size[0]:.1f} {size[1]:.1f} {size[2]:.1f}")
+            size = makeitgood.field_transform(obj)[2]
+            ff_col.label(text=f"Half size   {size[0]:.1f}   {size[1]:.1f}   {size[2]:.1f}")
             ff_col.operator("object.duplicate_force_field", text="Duplicate Force Field", icon="DUPLICATE")
 
         # FOB Object properties
@@ -260,8 +273,6 @@ class RVIO_PT_RevoltObjectPanel(bpy.types.Panel):
                 tri_col.label(text="High Flag: N/A")
 
             tri_col.operator("object.duplicate_trigger")
-            tri_col.operator("object.copy_trigger", text="Copy Trigger Values")
-            tri_col.operator("object.paste_trigger", text="Paste Trigger Values")
 
         # Visibox properties
         if obj and (getattr(obj, "is_visibox", False) or obj.get("is_visibox")):

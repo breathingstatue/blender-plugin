@@ -1,5 +1,5 @@
 import bpy
-import bmesh
+from .. import makeitgood
 
 class RVIO_PT_RevoltMIGPanel(bpy.types.Panel):
     bl_label = "MAKEITGOOD Properties"
@@ -10,7 +10,6 @@ class RVIO_PT_RevoltMIGPanel(bpy.types.Panel):
 
     def draw(self, context):
         layout = self.layout
-        obj = context.object
         scene = context.scene
         
         # Hull properties
@@ -23,9 +22,28 @@ class RVIO_PT_RevoltMIGPanel(bpy.types.Panel):
         mig_box.label(text="MAKEITGOOD")
 
         box = mig_box.box()
+        box.label(text="From Active Mesh", icon="MESH_DATA")
+        col = box.column(align=True)
+        col.prop(scene, "mig_mesh_type")
+        for prop in {
+            "FOB": ("selected_fob_object_id",),
+            "TRI": ("new_trigger_type",),
+            "VIS": ("visibox_create_type", "visibox_create_id"),
+            "FLD": ("new_force_field_type", "new_force_field_shape"),
+            "LIT": ("new_light_type",),
+        }.get(scene.mig_mesh_type, ()):
+            col.prop(scene, prop)
+        row = col.row(align=True)
+        row.operator("object.makeitgood_from_mesh", text="From Bounds", icon="CUBE").mode = "BOUNDS"
+        row.operator("object.makeitgood_from_mesh", text="Duplicate Mesh", icon="DUPLICATE").mode = "COPY"
+        col.operator("object.makeitgood_from_mesh", text="Convert in Place").mode = "IN_PLACE"
+        makeitgood.draw_clipboard(box, context)
+
+        box = mig_box.box()
         box.label(text="Track Zones:")
         col = box.column(align=True)
         col.operator("scene.add_track_zone", icon="MATCUBE", text="Create Track Zone")
+        col.operator("object.shift_track_zone_ids", icon="SORT_ASC", text="Shift Zone IDs…")
         col.operator("object.reverse_track_zones", icon='ARROW_LEFTRIGHT', text="Reverse Zone IDs")
 
         box = mig_box.box()
@@ -41,8 +59,11 @@ class RVIO_PT_RevoltMIGPanel(bpy.types.Panel):
         if scene.ai_nodes_secondary_path:
             col.prop(scene, "ai_nodes_branch_start", text="Split From")
         col.operator("scene.add_ai_node", icon="PLUS", text="Create AI Node")
+        col.prop(scene, "ai_nodes_closed_loop", text="Close Loop With All Zones")
+        col.prop(scene, "ai_nodes_use_fin")
         col.operator("scene.generate_ai_nodes_from_track_zones", icon="MOD_BUILD", text="Automated AI Nodes")
         col.operator("scene.automate_ai_overtake_line", icon="MOD_BUILD", text="Automated Overtake Line")
+        col.operator("object.reverse_ai_nodes", icon="ARROW_LEFTRIGHT")
 
         selected_box = box.box()
         selected_box.label(text="Selected Mesh Path")
@@ -57,8 +78,10 @@ class RVIO_PT_RevoltMIGPanel(bpy.types.Panel):
         col = box.column(align=True)
         col.prop(scene, "pos_nodes_split_route", text="Split Route")
         col.operator("scene.add_pos_node", icon="PLUS", text="Create Pos Node")
+        col.prop(scene, "pos_nodes_route_source", text="Route")
         col.prop(scene, "pos_nodes_auto_spacing", text="Auto Spacing", slider=True)
         col.operator("scene.generate_pos_nodes_from_track_zones", icon="MOD_BUILD", text="Automated Pos Nodes")
+        col.operator("object.reverse_pos_nodes", icon="ARROW_LEFTRIGHT")
         
         box = mig_box.box()
         box.label(text="Objects")

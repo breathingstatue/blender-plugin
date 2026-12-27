@@ -36,6 +36,7 @@ class RVIO_PT_RevoltViewLayerPanel(bpy.types.Panel):
 
         col = box.column(align=True)
         col.operator("object.assign_texture", text="Car Skin")
+        col.operator("object.revolt_material_designer", text="Material Designer", icon='MATERIAL')
 
         box = layout.box()
         box.label(text="Viewport Visibility")
